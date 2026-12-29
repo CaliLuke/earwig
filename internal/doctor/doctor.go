@@ -2,8 +2,6 @@
 package doctor
 
 import (
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,133 +9,158 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 
 	"github.com/CaliLuke/earwig/internal/config"
+	"github.com/CaliLuke/earwig/internal/daemon"
+	"github.com/CaliLuke/earwig/internal/exporter"
 	"github.com/CaliLuke/earwig/internal/spool"
 )
 
+type report struct {
+	out      io.Writer
+	problems []error
+	writeErr error
+}
+
+func (r *report) print(format string, args ...any) {
+	if r.writeErr == nil {
+		_, r.writeErr = fmt.Fprintf(r.out, format, args...)
+	}
+}
+
+func (r *report) check(label, detail string, err error) {
+	if err == nil {
+		r.print("[ok] %s: %s\n", label, detail)
+		return
+	}
+	r.problems = append(r.problems, fmt.Errorf("%s: %w", label, err))
+	r.print("[error] %s: %v\n", label, err)
+}
+
 func Run(cfg config.Config, out io.Writer) error {
-	var problems []error
-	var writeErr error
-	report := func(ok bool, label, detail string) {
-		state := "ok"
-		if !ok {
-			state = "error"
-			problems = append(problems, fmt.Errorf("%s: %s", label, detail))
-		}
-		if _, err := fmt.Fprintf(out, "[%s] %s: %s\n", state, label, detail); err != nil && writeErr == nil {
-			writeErr = err
-		}
-	}
-
-	supported := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
-	report(supported, "platform", runtime.GOOS+"/"+runtime.GOARCH)
-	if _, err := os.Stat(config.Path()); err == nil {
-		report(true, "config", config.Path())
-	} else if os.IsNotExist(err) {
-		report(true, "config", "defaults (no config file)")
+	r := report{out: out}
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		r.check("platform", "", fmt.Errorf("unsupported platform %s", platform))
 	} else {
-		report(false, "config", err.Error())
+		r.check("platform", platform, nil)
 	}
-
+	path := config.Path()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		r.check("config", "defaults (no config file)", nil)
+	} else {
+		r.check("config", path, err)
+	}
 	if len(cfg.WorkspaceRoots) == 0 {
-		report(false, "workspace roots", "none configured")
+		r.check("workspace roots", "", errors.New("none configured"))
 	}
 	for _, root := range cfg.WorkspaceRoots {
-		info, err := os.Stat(root)
-		report(err == nil && info.IsDir(), "workspace root", pathStatus(root, info, err))
+		r.check("workspace root", root, checkPath(root, true, false))
 	}
+	r.providers(cfg)
+	captureError, err := readCaptureError(cfg)
+	r.check("spool", cfg.SpoolPath, err)
+	if captureError != "" {
+		r.check("last capture", "", errors.New(captureError))
+	}
+	if cfg.JSONDir != "" {
+		r.check("JSON exporter", cfg.JSONDir, checkPath(cfg.JSONDir, true, true))
+	}
+	if cfg.OpikURL != "" {
+		r.check("Opik exporter", "configured (connectivity checked during sweep)", exporter.ValidateOpikURL(cfg.OpikURL))
+	}
+	if len(r.problems) == 0 {
+		r.print("ready\n")
+	} else {
+		r.print("not ready: %d problem(s)\n", len(r.problems))
+	}
+	return errors.Join(errors.Join(r.problems...), r.writeErr)
+}
 
+func (r *report) providers(cfg config.Config) {
 	if cfg.Claude {
-		info, err := os.Stat(cfg.ClaudeHelper)
-		helperOK := err == nil && !info.IsDir()
-		report(helperOK, "Claude helper", pathStatus(cfg.ClaudeHelper, info, err))
-		if helperOK && filepath.Ext(cfg.ClaudeHelper) == ".mjs" {
-			_, nodeErr := exec.LookPath("node")
-			report(nodeErr == nil, "Node.js", commandStatus("node", nodeErr))
+		if filepath.Ext(cfg.ClaudeHelper) == ".mjs" {
+			r.check("Claude helper", cfg.ClaudeHelper, checkPath(cfg.ClaudeHelper, false, false))
+			node, err := exec.LookPath("node")
+			r.check("Node.js", node, err)
+		} else {
+			helper, err := exec.LookPath(cfg.ClaudeHelper)
+			r.check("Claude helper", helper, err)
 		}
 	}
 	if cfg.Codex {
-		_, err := exec.LookPath("codex")
-		report(err == nil, "Codex CLI", commandStatus("codex", err))
+		codex, err := exec.LookPath("codex")
+		r.check("Codex CLI", codex, err)
 	}
 	if cfg.OMP {
-		info, err := os.Stat(cfg.OMPSessionsPath)
-		report(err == nil && info.IsDir(), "OMP sessions", pathStatus(cfg.OMPSessionsPath, info, err))
+		r.check("OMP sessions", cfg.OMPSessionsPath, checkPath(cfg.OMPSessionsPath, true, false))
 	}
+}
 
-	if !filepath.IsAbs(cfg.SpoolPath) {
-		report(false, "spool", cfg.SpoolPath)
-	} else {
-		captureError, err := readCaptureError(cfg.SpoolPath)
-		detail := cfg.SpoolPath
+// Output paths may be created on first use. Check their closest existing
+// parent without creating any files during diagnostics.
+func checkPath(path string, directory, output bool) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("expected an absolute path, got %q", path)
+	}
+	if output {
+		component, err := config.ExistingPath(path)
 		if err != nil {
-			detail += ": " + err.Error()
+			return err
 		}
-		report(err == nil, "spool", detail)
-		if err == nil && captureError != "" {
-			report(false, "last capture", captureError)
-		}
+		directory = directory || component != path
+		path = component
 	}
-	if cfg.JSONDir != "" {
-		report(filepath.IsAbs(cfg.JSONDir), "JSON exporter", cfg.JSONDir)
-	}
-	if cfg.OpikURL != "" {
-		report(true, "Opik exporter", cfg.OpikURL+" (connectivity checked during sweep)")
-	}
-
-	if len(problems) == 0 {
-		if _, err := fmt.Fprintln(out, "ready"); err != nil && writeErr == nil {
-			writeErr = err
-		}
-		return writeErr
-	}
-	if _, err := fmt.Fprintf(out, "not ready: %d problem(s)\n", len(problems)); err != nil && writeErr == nil {
-		writeErr = err
-	}
-	if writeErr != nil {
-		problems = append(problems, writeErr)
-	}
-	return errors.Join(problems...)
-}
-
-func pathStatus(path string, info os.FileInfo, err error) string {
+	info, err := os.Stat(path)
 	if err != nil {
-		return path + ": " + err.Error()
+		return err
 	}
-	if info.IsDir() {
-		return path
+	if directory && !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", path)
 	}
-	return path
+	if !directory && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if output {
+		return checkOutputAccess(path, directory)
+	}
+	return nil
 }
 
-func commandStatus(name string, err error) string {
-	if err != nil {
-		return err.Error()
+func checkOutputAccess(path string, directory bool) error {
+	// POSIX access(2) checks permissions and ACLs without opening a writer.
+	const write, search = 2, 1
+	if !directory {
+		if err := syscall.Access(path, write); err != nil {
+			return fmt.Errorf("cannot write %s: %w", path, err)
+		}
+		// SQLite sidecars and locks live beside the resolved spool.
+		resolved, err := spool.ResolvePath(path)
+		if err != nil {
+			return err
+		}
+		path = filepath.Dir(resolved)
 	}
-	path, _ := exec.LookPath(name)
-	return path
+	if err := syscall.Access(path, write|search); err != nil {
+		return fmt.Errorf("cannot create files in %s: %w", path, err)
+	}
+	return nil
 }
-func readCaptureError(path string) (string, error) {
-	store, err := spool.Open(path)
+
+func readCaptureError(cfg config.Config) (string, error) {
+	path := cfg.SpoolPath
+	if err := checkPath(path, false, true); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return "", nil
+	}
+	store, err := spool.OpenReadOnly(path)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = store.Close() }()
 
-	raw, err := store.GetHealth("last_sweep_error")
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var captureError *string
-	if err = json.Unmarshal([]byte(raw), &captureError); err != nil {
-		return "", err
-	}
-	if captureError == nil {
-		return "", nil
-	}
-	return *captureError, nil
+	return daemon.CaptureError(store, cfg)
 }

@@ -8,14 +8,6 @@ version=v0.0.0
 os=$(go env GOHOSTOS)
 arch=$(go env GOHOSTARCH)
 artifact="earwig_0.0.0_${os}_${arch}.tar.gz"
-./scripts/package-release "$version" >/dev/null
-
-(cd dist && if command -v sha256sum >/dev/null 2>&1; then
-	sha256sum -c "$artifact.sha256"
-else
-	shasum -a 256 -c "$artifact.sha256"
-fi)
-
 tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
 distribution_tmp=$(mktemp -d "$tmp_base/earwig-distribution.XXXXXX")
 cleanup() {
@@ -26,24 +18,42 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-tar -xzf "dist/$artifact" -C "$distribution_tmp"
+EARWIG_DIST_DIR="$distribution_tmp" ./scripts/package-release "$version" >/dev/null
+
+(cd "$distribution_tmp" && if command -v sha256sum >/dev/null 2>&1; then
+	sha256sum -c "$artifact.sha256"
+else
+	shasum -a 256 -c "$artifact.sha256"
+fi)
+
+tar -xzf "$distribution_tmp/$artifact" -C "$distribution_tmp"
 package_dir="$distribution_tmp/earwig_0.0.0"
 test -f "$package_dir/LICENSE"
-"$package_dir/earwig" version | grep -F "$version" >/dev/null
+"$package_dir/earwig" version > "$distribution_tmp/version.txt"
+grep -F "$version" "$distribution_tmp/version.txt" >/dev/null
 mkdir -p "$distribution_tmp/workspace"
 claude_config="$distribution_tmp/claude-config"
 project_key=$(printf '%s' "$distribution_tmp/workspace" | sed 's/[^a-zA-Z0-9]/-/g')
 mkdir -p "$claude_config/projects/$project_key"
 sed "s|__WORKSPACE__|$distribution_tmp/workspace|g" testdata/provider/claude-session.jsonl \
 	> "$claude_config/projects/$project_key/0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl"
-CLAUDE_CONFIG_DIR="$claude_config" "$package_dir/claude-reader" list | grep -F '0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' >/dev/null
-CLAUDE_CONFIG_DIR="$claude_config" "$package_dir/claude-reader" read \
-	0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee --dir "$distribution_tmp/workspace" \
-	| grep -F 'assistant' >/dev/null
+export CLAUDE_CONFIG_DIR="$claude_config"
+"$package_dir/claude-reader" list > "$distribution_tmp/list.json"
+grep -F '0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' "$distribution_tmp/list.json" >/dev/null
+"$package_dir/claude-reader" read 0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee \
+	--dir "$distribution_tmp/workspace" > "$distribution_tmp/session.json"
+grep -F 'assistant' "$distribution_tmp/session.json" >/dev/null
 config_path="$distribution_tmp/config.toml"
 printf 'workspace_roots = [%s]\nclaude = true\ncodex = false\nomp = false\nspool_path = %s\njsondir = %s\n' \
 	"\"$distribution_tmp/workspace\"" "\"$distribution_tmp/spool.sqlite\"" "\"$distribution_tmp/json\"" > "$config_path"
-EARWIG_CONFIG="$config_path" "$package_dir/earwig" doctor | grep -Fx ready >/dev/null
+export EARWIG_CONFIG="$config_path"
+"$package_dir/earwig" doctor > "$distribution_tmp/doctor.txt"
+grep -Fx ready "$distribution_tmp/doctor.txt" >/dev/null
+"$package_dir/earwig" sweep
+"$package_dir/earwig" status > "$distribution_tmp/status.txt"
+grep -F 'turns: 2 total' "$distribution_tmp/status.txt" >/dev/null
+"$package_dir/earwig" export --dir "$distribution_tmp/manual"
+diff -r "$distribution_tmp/json" "$distribution_tmp/manual"
 
 checksums="$distribution_tmp/checksums.txt"
 for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
@@ -52,4 +62,18 @@ done
 ./scripts/render-homebrew-formula "$version" "$checksums" > "$distribution_tmp/earwig.rb"
 ruby -c "$distribution_tmp/earwig.rb" >/dev/null
 grep -F 'environment_variables PATH: std_service_path_env' "$distribution_tmp/earwig.rb" >/dev/null
+invalid="$distribution_tmp/invalid.txt"
+reject_checksums() {
+	if ./scripts/render-homebrew-formula "$version" "$invalid" > "$distribution_tmp/rejected.rb" 2>/dev/null; then
+		printf 'accepted %s checksum\n' "$1" >&2
+		exit 1
+	fi
+	test ! -s "$distribution_tmp/rejected.rb"
+}
+sed '1d' "$checksums" > "$invalid"
+reject_checksums missing
+sed '1s/^0/X/' "$checksums" > "$invalid"
+reject_checksums malformed
+sed '1p' "$checksums" > "$invalid"
+reject_checksums duplicate
 printf 'VERIFY-DISTRIBUTION PASS (%s/%s)\n' "$os" "$arch"

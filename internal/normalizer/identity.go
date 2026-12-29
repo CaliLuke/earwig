@@ -8,11 +8,16 @@ import (
 	"time"
 )
 
-func parseMS(v any, fallback int64) int64 {
+// TimestampMS converts provider dates uniformly for checkpoints and trace IDs.
+func TimestampMS(v any, fallback int64) int64 {
 	switch x := v.(type) {
 	case string:
-		t, e := time.Parse(time.RFC3339Nano, x)
-		if e == nil {
+		t, err := time.Parse(time.RFC3339Nano, x)
+		if err != nil {
+			// A timestamp without a zone denotes UTC, regardless of host settings.
+			t, err = time.Parse("2006-01-02T15:04:05", x)
+		}
+		if err == nil {
 			return t.UnixMilli()
 		}
 	case float64:
@@ -41,5 +46,5 @@ func DeterministicUUIDv7(timestampMS int64, parts ...string) string {
 }
 
 func TraceID(provider, sessionID string, t Turn, fallback int64) string {
-	return DeterministicUUIDv7(parseMS(t.StartedAt, fallback), provider, sessionID, t.ID)
+	return DeterministicUUIDv7(TimestampMS(t.StartedAt, fallback), provider, sessionID, t.ID)
 }

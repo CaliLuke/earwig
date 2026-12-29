@@ -1,10 +1,14 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -25,13 +29,31 @@ type Config struct {
 }
 
 func Default() Config {
-	h, _ := os.UserHomeDir()
+	home, _ := os.UserHomeDir()
+	return defaults(home)
+}
+
+func defaults(home string) Config {
 	project := os.Getenv("OPIK_PROJECT_NAME")
 	if project == "" {
 		project = "earwig"
 	}
-	return Config{WorkspaceRoots: []string{h}, Claude: true, Codex: true, OMP: true, OMPSessionsPath: DefaultOMPSessionsPath(), SpoolPath: filepath.Join(h, ".local", "share", "earwig", "spool.sqlite"), JSONDir: filepath.Join(h, ".local", "share", "earwig", "json"), OpikProject: project, ClaudeHelper: defaultClaudeHelper(), ActivePollSeconds: 15, IdlePollSeconds: 300}
+	data := filepath.Join(home, ".local", "share", "earwig")
+	return Config{
+		WorkspaceRoots:    []string{home},
+		Claude:            true,
+		Codex:             true,
+		OMP:               true,
+		OMPSessionsPath:   DefaultOMPSessionsPath(),
+		SpoolPath:         filepath.Join(data, "spool.sqlite"),
+		JSONDir:           filepath.Join(data, "json"),
+		OpikProject:       project,
+		ClaudeHelper:      defaultClaudeHelper(),
+		ActivePollSeconds: 15,
+		IdlePollSeconds:   300,
+	}
 }
+
 func Path() string {
 	if p := os.Getenv("EARWIG_CONFIG"); p != "" {
 		return p
@@ -39,37 +61,94 @@ func Path() string {
 	h, _ := os.UserHomeDir()
 	return filepath.Join(h, ".config", "earwig", "config.toml")
 }
+
+// ExistingPath returns the nearest existing path component. A dangling
+// symlink is an error, even when a missing file would otherwise be allowed.
+func ExistingPath(path string) (string, error) {
+	for {
+		info, err := os.Lstat(path)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				if _, err = os.Stat(path); err != nil {
+					return "", fmt.Errorf("unresolved symlink: %w", err)
+				}
+			}
+			return path, nil
+		}
+		parent := filepath.Dir(path)
+		if !os.IsNotExist(err) || parent == path {
+			return "", err
+		}
+		path = parent
+	}
+}
+
 func Load() (Config, error) {
-	c := Default()
-	path := Path()
-	if !filepath.IsAbs(path) {
-		path, _ = filepath.Abs(path)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Config{}, err
 	}
-	b, e := os.ReadFile(path)
-	if os.IsNotExist(e) {
-		return c, nil
+	if !filepath.IsAbs(home) {
+		return Config{}, errors.New("HOME must be an absolute path")
 	}
-	if e != nil {
-		return c, e
+	c := defaults(home)
+	path, err := filepath.Abs(Path())
+	if err != nil {
+		return c, err
 	}
-	if e = toml.Unmarshal(b, &c); e != nil {
-		return c, e
+	b, err := os.ReadFile(path)
+	// Only the default path is optional. A missing explicit config must
+	// never widen a restricted workspace to the entire home directory.
+	if os.IsNotExist(err) && os.Getenv("EARWIG_CONFIG") == "" {
+		component, pathErr := ExistingPath(path)
+		if pathErr != nil {
+			return c, pathErr
+		}
+		if component != path {
+			return c, nil
+		}
 	}
-	base := filepath.Dir(path)
-	for i := range c.WorkspaceRoots {
-		c.WorkspaceRoots[i] = absoluteFrom(base, c.WorkspaceRoots[i])
+	if err != nil {
+		return c, err
+	}
+	// A misspelled workspace_roots must never silently select the entire home.
+	if err = toml.NewDecoder(bytes.NewReader(b)).DisallowUnknownFields().Decode(&c); err != nil {
+		var missing *toml.StrictMissingError
+		if errors.As(err, &missing) {
+			return c, fmt.Errorf("%s: unknown setting %q", path, missing.Errors[0].Key())
+		}
+		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	err = c.resolve(filepath.Dir(path))
+	return c, err
+}
+
+func (c *Config) resolve(base string) error {
+	for i, root := range c.WorkspaceRoots {
+		if strings.TrimSpace(root) == "" {
+			return errors.New("workspace_roots contains an empty path")
+		}
+		c.WorkspaceRoots[i] = absoluteFrom(base, root)
 	}
 	c.SpoolPath = absoluteFrom(base, c.SpoolPath)
 	c.JSONDir = absoluteFrom(base, c.JSONDir)
 	c.ClaudeHelper = absoluteFrom(base, c.ClaudeHelper)
+	if c.OMP && strings.TrimSpace(c.OMPSessionsPath) == "" {
+		return errors.New("omp_sessions_path must not be empty when OMP is enabled")
+	}
 	c.OMPSessionsPath = absoluteFrom(base, c.OMPSessionsPath)
 	if c.SpoolPath == "" {
-		return c, fmt.Errorf("spool_path must not be empty")
+		return errors.New("spool_path must not be empty")
 	}
 	if c.OpikURL != "" && strings.TrimSpace(c.OpikProject) == "" {
-		return c, fmt.Errorf("opik_project must not be empty when opik_url is configured")
+		return errors.New("opik_project must not be empty when opik_url is configured")
 	}
-	return c, nil
+	for name, seconds := range map[string]int{"active_poll_seconds": c.ActivePollSeconds, "idle_poll_seconds": c.IdlePollSeconds} {
+		if seconds <= 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+			return fmt.Errorf("%s must be a positive duration in seconds", name)
+		}
+	}
+	return nil
 }
 
 func defaultClaudeHelper() string {
@@ -140,11 +219,35 @@ func DefaultOMPSessionsPath() string {
 	}
 	return filepath.Join(filepath.Clean(configRoot), "agent", "sessions")
 }
+
+func ClaudeDir() string {
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		return filepath.Clean(dir)
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".claude")
+}
+
+func (c Config) WatchPaths() []string {
+	var paths []string
+	if c.Claude {
+		paths = append(paths, filepath.Join(ClaudeDir(), "projects"))
+	}
+	if c.Codex {
+		paths = append(paths, CodexSessionsPath())
+	}
+	if c.OMP {
+		paths = append(paths, c.OMPSessionsPath)
+	}
+	return paths
+}
+
 func Allowed(c Config, cwd string) bool {
-	cwd = filepath.Clean(cwd)
-	for _, r := range c.WorkspaceRoots {
-		r = filepath.Clean(r)
-		if cwd == r || strings.HasPrefix(cwd, r+string(filepath.Separator)) {
+	if !filepath.IsAbs(cwd) {
+		return false
+	}
+	for _, root := range c.WorkspaceRoots {
+		if rel, err := filepath.Rel(root, cwd); err == nil && filepath.IsLocal(rel) {
 			return true
 		}
 	}

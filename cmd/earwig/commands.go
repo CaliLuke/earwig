@@ -6,17 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/CaliLuke/earwig/internal/config"
 	"github.com/CaliLuke/earwig/internal/daemon"
 	"github.com/CaliLuke/earwig/internal/doctor"
-	"github.com/CaliLuke/earwig/internal/exporter"
 	"github.com/CaliLuke/earwig/internal/hooks"
 	"github.com/CaliLuke/earwig/internal/provider"
 	"github.com/CaliLuke/earwig/internal/spool"
@@ -91,19 +87,8 @@ func newSweepCommand(app *application) *cobra.Command {
 			}
 			return nil
 		},
-		RunE: func(_ *cobra.Command, _ []string) error {
-			sw, err := app.sweeper()
-			if err != nil {
-				return err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-			// Capture failures are reported without changing the historical
-			// sweep exit contract; durable rows may still have been captured.
-			if err = sw.Sweep(ctx, daemon.SweepOptions{Session: session, Provider: providerName}); err != nil {
-				_, _ = fmt.Fprintln(app.err, "earwig:", err)
-			}
-			return nil
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return app.sweep(cmd.Context(), daemon.SweepOptions{Session: session, Provider: providerName})
 		},
 	}
 	cmd.Flags().StringVar(&session, "session", "", "capture only this session ID")
@@ -119,19 +104,11 @@ func newWatchCommand(app *application) *cobra.Command {
 		GroupID: captureGroup,
 		Args:    cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg, err := app.config()
-			if err != nil {
-				return err
-			}
-			store, err := app.openSpool()
-			if err != nil {
-				return err
-			}
 			sw, err := app.sweeper()
 			if err != nil {
 				return err
 			}
-			lock, err := daemon.Acquire(cfg.SpoolPath + ".lock")
+			lock, err := daemon.Acquire(sw.Spool.Path() + ".lock")
 			if err != nil {
 				app.exitCode = 2
 				return err
@@ -139,9 +116,7 @@ func newWatchCommand(app *application) *cobra.Command {
 			defer lock.Release()
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			home, _ := os.UserHomeDir()
-			paths := []string{filepath.Join(home, ".claude", "projects"), config.CodexSessionsPath(), cfg.OMPSessionsPath}
-			return daemon.Watch(ctx, &daemon.Watcher{Sweeper: sw, Spool: store}, paths)
+			return daemon.Watch(ctx, &daemon.Watcher{Sweeper: sw}, sw.Config.WatchPaths())
 		},
 	}
 }
@@ -157,194 +132,15 @@ func newStopCommand(app *application) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return daemon.Stop(cfg.SpoolPath + ".lock")
+			path, err := spool.ResolvePath(cfg.SpoolPath)
+			if errors.Is(err, os.ErrNotExist) {
+				path = cfg.SpoolPath
+			} else if err != nil {
+				return err
+			}
+			return daemon.Stop(path + ".lock")
 		},
 	}
-}
-
-func newPruneCommand(app *application) *cobra.Command {
-	var older string
-	cmd := &cobra.Command{
-		Use:     "prune",
-		Short:   "Remove old turns that are not protected upstream",
-		GroupID: maintenanceGroup,
-		Args:    cobra.NoArgs,
-		PreRunE: func(_ *cobra.Command, _ []string) error {
-			duration, err := time.ParseDuration(older)
-			if err != nil || duration <= 0 {
-				return fmt.Errorf("--older-than must be a positive duration such as 720h")
-			}
-			return nil
-		},
-		RunE: func(_ *cobra.Command, _ []string) error {
-			duration, _ := time.ParseDuration(older)
-			cfg, err := app.config()
-			if err != nil {
-				return err
-			}
-			store, err := app.openSpool()
-			if err != nil {
-				return err
-			}
-			before := time.Now().Add(-duration)
-			opikIDs, err := store.ExportedTraceIDsBefore("opik", before)
-			if err != nil {
-				return err
-			}
-			protected := map[string]bool{}
-			if len(opikIDs) > 0 {
-				if cfg.OpikURL == "" {
-					return fmt.Errorf("cannot prune: opik_url is required to verify retention tags for %d exported traces", len(opikIDs))
-				}
-				protected, err = (exporter.Opik{
-					URL:         cfg.OpikURL,
-					ProjectName: cfg.OpikProject,
-				}).ProtectedTraceIDs(opikIDs)
-				if err != nil {
-					return fmt.Errorf("cannot verify upstream retention state: %w", err)
-				}
-			}
-			count, err := store.Prune(before, protected)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintf(app.out, "Pruned %d turns.\n", count)
-			return err
-		},
-	}
-	cmd.Flags().StringVar(&older, "older-than", "", "prune turns older than this duration (for example 720h)")
-	_ = cmd.MarkFlagRequired("older-than")
-	return cmd
-}
-
-func newExportCommand(app *application) *cobra.Command {
-	var directory string
-	cmd := &cobra.Command{
-		Use:     "export",
-		Short:   "Export captured turns",
-		Long:    "Capture available sessions, then export every captured turn to a JSON directory.",
-		GroupID: inspectGroup,
-		Args:    cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			sw, err := app.sweeper()
-			if err != nil {
-				return err
-			}
-			// Explicit directory exports are snapshots. Automatic exporter
-			// checkpoints must not hide rows written to a different directory.
-			sw.Config.JSONDir = ""
-			sw.Config.OpikURL = ""
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-			captureErr := sw.Sweep(ctx, daemon.SweepOptions{})
-
-			target := exporter.JSONDir{Dir: directory}
-			if err = target.Health(); err != nil {
-				return errors.Join(fmt.Errorf("prepare export directory: %w", err), captureErr)
-			}
-			exported, exportErr := sw.Spool.WalkRows(target.WriteRow)
-			if exportErr != nil {
-				return errors.Join(
-					fmt.Errorf("export stopped after %d %s: %w", exported, plural(exported, "turn", "turns"), exportErr),
-					captureErr,
-				)
-			}
-			if _, err = fmt.Fprintf(app.out, "Exported %s %s to %s.\n", comma(exported), plural(exported, "turn", "turns"), directory); err != nil {
-				return errors.Join(err, captureErr)
-			}
-			if captureErr != nil {
-				return fmt.Errorf("capture before export failed: %w", captureErr)
-			}
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&directory, "dir", "", "directory to receive all captured turns as JSON files")
-	_ = cmd.MarkFlagRequired("dir")
-	cmd.AddCommand(newOpikExportCommand(app))
-	return cmd
-}
-
-func newOpikExportCommand(app *application) *cobra.Command {
-	var opikURL, project string
-	var sessionIDs []string
-	cmd := &cobra.Command{
-		Use:   "opik",
-		Short: "Export selected captured sessions to Opik",
-		Long: "Export only the selected sessions from Earwig's existing local spool directly to Opik. " +
-			"Session IDs may be full IDs or globally unique prefixes. This command does not capture new data or export unrelated pending sessions.",
-		Example: "  earwig export opik --url https://opik.example.ts.net --session 019fb35e\n" +
-			"  earwig export opik --url https://opik.example.ts.net --project review --session 019fb35e --session 029fb35e",
-		Args: cobra.NoArgs,
-		PreRunE: func(cmd *cobra.Command, _ []string) error {
-			// Let Cobra report its native required-flag errors before
-			// validating values that were actually provided.
-			if !cmd.Flags().Changed("url") || !cmd.Flags().Changed("session") {
-				return nil
-			}
-			opikURL = strings.TrimSpace(opikURL)
-			project = strings.TrimSpace(project)
-			if project == "" {
-				return fmt.Errorf("--project must not be empty")
-			}
-			for index := range sessionIDs {
-				sessionIDs[index] = strings.TrimSpace(sessionIDs[index])
-				if len(sessionIDs[index]) < 4 {
-					return fmt.Errorf("--session values must contain at least 4 characters")
-				}
-			}
-			return (exporter.Opik{URL: opikURL, ProjectName: project}).Validate()
-		},
-		RunE: func(_ *cobra.Command, _ []string) error {
-			store, err := app.openSpool()
-			if err != nil {
-				return err
-			}
-			rows := make([]spool.Row, 0)
-			selected := make(map[string]bool)
-			for _, requestedID := range sessionIDs {
-				session, findErr := store.FindSession(requestedID)
-				if findErr != nil {
-					return fmt.Errorf("resolve session %q: %w", requestedID, findErr)
-				}
-				key := session.Provider + "\x00" + session.SessionID
-				if selected[key] {
-					continue
-				}
-				sessionRows, rowsErr := store.RowsForSession(session.Provider, session.SessionID)
-				if rowsErr != nil {
-					return fmt.Errorf("load session %s: %w", session.SessionID, rowsErr)
-				}
-				if len(sessionRows) == 0 {
-					return fmt.Errorf("session %s has no captured turns to export", session.SessionID)
-				}
-				selected[key] = true
-				rows = append(rows, sessionRows...)
-			}
-			target := exporter.Opik{URL: opikURL, ProjectName: project}
-			if err = target.Export(rows); err != nil {
-				return fmt.Errorf("export selected sessions to Opik: %w", err)
-			}
-			_, err = fmt.Fprintf(
-				app.out,
-				"Exported %s %s from %s %s to Opik project %q.\n",
-				comma(len(rows)),
-				plural(len(rows), "turn", "turns"),
-				comma(len(selected)),
-				plural(len(selected), "session", "sessions"),
-				project,
-			)
-			return err
-		},
-	}
-	cmd.Flags().StringVar(&opikURL, "url", "", "Opik base URL")
-	cmd.Flags().StringVarP(&project, "project", "p", config.Default().OpikProject, "Opik project name")
-	cmd.Flags().StringArrayVarP(&sessionIDs, "session", "s", nil, "session ID or unique prefix (repeat for multiple sessions)")
-	_ = cmd.MarkFlagRequired("url")
-	_ = cmd.MarkFlagRequired("session")
-	_ = cmd.RegisterFlagCompletionFunc("session", func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return completeSessionIDs(app, toComplete)
-	})
-	return cmd
 }
 
 func newHooksCommand(app *application) *cobra.Command {

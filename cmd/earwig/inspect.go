@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/CaliLuke/earwig/internal/daemon"
+	"github.com/CaliLuke/earwig/internal/exporter"
 	"github.com/CaliLuke/earwig/internal/spool"
 )
 
@@ -335,6 +336,7 @@ type destinationStatus struct {
 }
 
 type statusResult struct {
+	WatchError     string              `json:"watch_error,omitempty"`
 	Healthy        bool                `json:"healthy"`
 	Daemon         daemonStatus        `json:"daemon"`
 	LastPoll       string              `json:"last_poll,omitempty"`
@@ -393,7 +395,7 @@ func collectStatus(app *application) (statusResult, error) {
 	if err != nil {
 		return statusResult{}, err
 	}
-	pid, running, err := daemon.LockStatus(cfg.SpoolPath + ".lock")
+	pid, running, err := daemon.LockStatus(store.Path() + ".lock")
 	if err != nil {
 		return statusResult{}, err
 	}
@@ -407,30 +409,55 @@ func collectStatus(app *application) (statusResult, error) {
 		GapWarnings:  sessionStats.GapWarnings,
 		Destinations: []destinationStatus{},
 	}
-	result.LastPoll = healthString(store, "last_poll")
-	result.LastSweep = healthString(store, "last_sweep_completed")
-	result.LastSuccessful = healthString(store, "last_sweep_success")
-	result.LastError = healthString(store, "last_sweep_error")
-
-	if cfg.JSONDir != "" {
-		result.Destinations = append(result.Destinations, collectDestination(store, "jsondir", cfg.JSONDir, ""))
-	}
-	if cfg.OpikURL != "" {
-		result.Destinations = append(result.Destinations, collectDestination(store, "opik", "", cfg.OpikURL))
-	}
-	for _, destination := range result.Destinations {
-		if destination.Behind != "" || destination.Pending > 0 {
-			result.Healthy = false
+	for key, field := range map[string]*string{
+		"last_poll":            &result.LastPoll,
+		"last_sweep_completed": &result.LastSweep,
+		"last_sweep_success":   &result.LastSuccessful,
+	} {
+		*field, err = store.HealthString(key)
+		if err != nil {
+			return statusResult{}, fmt.Errorf("read %s: %w", key, err)
 		}
 	}
+	result.LastError, err = daemon.CaptureError(store, cfg)
+	if err != nil {
+		return statusResult{}, err
+	}
+	if running {
+		result.WatchError, err = store.HealthString("watch_error")
+		if err != nil {
+			return statusResult{}, err
+		}
+	}
+	if result.LastError != "" || result.WatchError != "" {
+		result.Healthy = false
+	}
+	for _, target := range daemon.Exporters(cfg) {
+		dest := destinationStatus{Name: target.Name()}
+		dest.Behind, err = store.HealthString("exporter_" + dest.Name + "_behind")
+		if err != nil {
+			return statusResult{}, err
+		}
+		switch dest.Name {
+		case "jsondir":
+			dest.Path = cfg.JSONDir
+		case "opik":
+			if urlErr := exporter.ValidateOpikURL(cfg.OpikURL); urlErr != nil {
+				dest.Behind = urlErr.Error()
+			} else {
+				dest.URL = cfg.OpikURL
+			}
+		}
+		dest.Pending, err = store.PendingCount(dest.Name)
+		if err != nil {
+			return statusResult{}, err
+		}
+		if dest.Behind != "" || dest.Pending > 0 {
+			result.Healthy = false
+		}
+		result.Destinations = append(result.Destinations, dest)
+	}
 	return result, nil
-}
-
-func collectDestination(store *spool.Spool, name, path, url string) destinationStatus {
-	result := destinationStatus{Name: name, Path: path, URL: url}
-	result.Behind = healthString(store, "exporter_"+name+"_behind")
-	result.Pending, _ = store.PendingCount(name)
-	return result
 }
 
 func writeStatus(app *application, result statusResult) error {
@@ -471,6 +498,9 @@ func writeStatus(app *application, result statusResult) error {
 		}
 		_, _ = fmt.Fprintf(&report, "%s: %s\n", friendlyDestination(destination.Name), detail)
 	}
+	if result.WatchError != "" {
+		_, _ = fmt.Fprintf(&report, "\nWatch error: %s\n", result.WatchError)
+	}
 	if result.LastError != "" {
 		_, _ = fmt.Fprintf(&report, "\nLast capture error: %s\n", result.LastError)
 	}
@@ -487,23 +517,11 @@ func writeStatus(app *application, result statusResult) error {
 	return err
 }
 
-func writeJSON(out interface{ Write([]byte) (int, error) }, value any) error {
+func writeJSON(out io.Writer, value any) error {
 	encoder := json.NewEncoder(out)
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(value)
-}
-
-func healthString(store *spool.Spool, key string) string {
-	raw, err := store.GetHealth(key)
-	if err != nil || raw == "null" {
-		return ""
-	}
-	var value string
-	if json.Unmarshal([]byte(raw), &value) == nil {
-		return value
-	}
-	return strings.Trim(raw, `"`)
 }
 
 func providerSource(name string) string {

@@ -42,3 +42,12 @@ test('validates read arguments and includes system messages', async () => {
   assert.equal(result.messages[0].type, 'system');
   assert.equal(options.includeSystemMessages, true);
 });
+
+test('accepts exactly the session limit and rejects overflow', async () => {
+  const session = {sessionId: 'fixture', cwd: '/tmp', lastModified: 1};
+  const sdk = (count) => ({
+    listSessions: ({offset, limit}) => Array(Math.min(count - offset, limit)).fill(session),
+  });
+  assert.equal((await run(sdk(50000), {command: 'list'})).length, 50000);
+  await assert.rejects(run(sdk(50001), {command: 'list'}), /safety limit/);
+});

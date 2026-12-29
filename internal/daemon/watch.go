@@ -3,257 +3,224 @@ package daemon
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-
-	"github.com/CaliLuke/earwig/internal/spool"
 )
 
-type Lock struct {
-	file *os.File
-}
-
-func Acquire(path string) (*Lock, error) {
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return nil, e
-	}
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
-		_ = f.Close()
-		if errors.Is(e, syscall.EWOULDBLOCK) || errors.Is(e, syscall.EAGAIN) {
-			if pid, running, statusErr := LockStatus(path); statusErr == nil && running {
-				return nil, fmt.Errorf("daemon already running (pid %d)", pid)
-			}
-			return nil, fmt.Errorf("daemon already running")
-		}
-		return nil, e
-	}
-	if e = f.Truncate(0); e == nil {
-		_, e = f.Seek(0, 0)
-	}
-	if e == nil {
-		_, e = fmt.Fprint(f, os.Getpid())
-	}
-	if e != nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-		return nil, e
-	}
-	_ = f.Sync()
-	return &Lock{file: f}, nil
-}
-func (l *Lock) Release() {
-	if l == nil {
-		return
-	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
-	_ = l.file.Close()
-}
-
-// LockStatus distinguishes a live owner from a stale, intentionally
-// persistent lock file. flock ownership is released by the kernel on exit,
-// including SIGKILL.
-func LockStatus(path string) (pid int, running bool, err error) {
-	f, err := os.OpenFile(path, os.O_RDWR, 0600)
-	if os.IsNotExist(err) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = f.Close() }()
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		return 0, false, nil
-	}
-	if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-		return 0, false, err
-	}
-	b := make([]byte, 64)
-	n, readErr := f.ReadAt(b, 0)
-	if readErr != nil && n == 0 {
-		return 0, true, readErr
-	}
-	pid, err = strconv.Atoi(strings.TrimSpace(string(b[:n])))
-	if err != nil || pid <= 1 {
-		return 0, true, fmt.Errorf("daemon lock contains invalid pid")
-	}
-	return pid, true, nil
-}
-
-func Stop(path string) error {
-	pid, running, e := LockStatus(path)
-	if e != nil {
-		return e
-	}
-	if !running {
-		return fmt.Errorf("daemon is not running")
-	}
-	p, e := os.FindProcess(pid)
-	if e != nil {
-		return e
-	}
-	return p.Signal(os.Interrupt)
-}
-
 type Watcher struct {
-	Sweeper        *Sweeper
-	Spool          *spool.Spool
-	SweepTimeout   time.Duration
-	mu             sync.Mutex
-	running, dirty bool
-	done           chan struct{}
-	sweep          func(context.Context) error
+	Sweeper      *Sweeper
+	SweepTimeout time.Duration
 }
 
-func (w *Watcher) trigger(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	if w.Sweeper != nil {
-		w.Sweeper.note("last_poll", time.Now())
-	}
-	w.mu.Lock()
-	if ctx.Err() != nil {
-		w.mu.Unlock()
-		return
-	}
-	if w.running {
-		w.dirty = true
-		w.mu.Unlock()
-		return
-	}
-	w.running = true
-	w.dirty = false
-	w.done = make(chan struct{})
-	w.mu.Unlock()
-	go func() {
-		for {
-			timeout := w.SweepTimeout
-			if timeout <= 0 {
-				timeout = 3 * time.Minute
-			}
-			sweepCtx, cancel := context.WithTimeout(ctx, timeout)
-			if w.sweep != nil {
-				_ = w.sweep(sweepCtx)
-			} else {
-				_ = w.Sweeper.Sweep(sweepCtx, SweepOptions{})
-			}
-			cancel()
-			w.mu.Lock()
-			if ctx.Err() != nil || !w.dirty {
-				w.running = false
-				w.dirty = false
-				close(w.done)
-				w.mu.Unlock()
-				return
-			}
-			w.dirty = false
-			w.mu.Unlock()
-		}
-	}()
-}
-
-// wait joins the one sweep worker. The worker owns every provider child until
-// its provider has terminated and waited for it, so Watch must join the worker
-// before releasing the daemon lock and exiting.
-func (w *Watcher) wait() {
-	w.mu.Lock()
-	done := w.done
-	w.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-}
-
-func addWatchTree(watcher *fsnotify.Watcher, root string) error {
-	var watchErrors []error
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			watchErrors = append(watchErrors, err)
-			return nil
-		}
-		if d.IsDir() {
-			if err = watcher.Add(path); err != nil {
-				watchErrors = append(watchErrors, err)
-			}
-		}
-		return nil
-	})
-	return errors.Join(append(watchErrors, err)...)
-}
-
-func (w *Watcher) noteWatchError(err error) {
-	if err != nil && w.Sweeper != nil {
-		w.Sweeper.note("watch_error", err.Error())
-	}
-}
-
+// A single worker and one buffered trigger serialize sweeps and coalesce
+// activity during a sweep into exactly one follow-up.
 func Watch(ctx context.Context, w *Watcher, paths []string) error {
-	f, e := fsnotify.NewWatcher()
-	if e != nil {
-		return e
+	f, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
 	}
 	defer func() { _ = f.Close() }()
-	for _, p := range paths {
-		_ = addWatchTree(f, p)
+
+	trigger, stop := startSweepWorker(ctx, w.poll)
+	defer stop() // The caller may close the spool and release the lock on return.
+	return w.listen(ctx, f, paths, trigger)
+}
+
+func startSweepWorker(ctx context.Context, poll func(context.Context)) (trigger, stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	var worker sync.WaitGroup
+	pending := make(chan struct{}, 1)
+	worker.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pending:
+				if ctx.Err() != nil {
+					return
+				}
+				poll(ctx)
+			}
+		}
+	})
+	stop = func() { cancel(); worker.Wait() }
+	trigger = func() {
+		select {
+		case pending <- struct{}{}:
+		default:
+		}
 	}
-	w.trigger(ctx)
-	var activePollSeconds, idlePollSeconds int
-	if w.Sweeper != nil {
-		activePollSeconds = w.Sweeper.Config.ActivePollSeconds
-		idlePollSeconds = w.Sweeper.Config.IdlePollSeconds
+
+	return trigger, stop
+}
+
+func (w *Watcher) poll(ctx context.Context) {
+	timeout := w.SweepTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
 	}
-	activeEvery := time.Duration(activePollSeconds) * time.Second
-	if activeEvery <= 0 {
-		activeEvery = 15 * time.Second
-	}
-	idleEvery := time.Duration(idlePollSeconds) * time.Second
-	if idleEvery <= 0 {
-		idleEvery = 5 * time.Minute
-	}
-	poll := time.NewTicker(activeEvery)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	w.Sweeper.note("last_poll", time.Now())
+	_ = w.Sweeper.Sweep(ctx, SweepOptions{})
+}
+
+func (w *Watcher) listen(ctx context.Context, f *fsnotify.Watcher, paths []string, trigger func()) error {
+	active := pollInterval(w.Sweeper.Config.ActivePollSeconds, 15*time.Second)
+	idle := pollInterval(w.Sweeper.Config.IdlePollSeconds, 5*time.Minute)
+	poll := time.NewTimer(0) // Startup catch-up.
 	defer poll.Stop()
-	lastChange, lastIdlePoll := time.Now(), time.Now()
-	debounce := time.NewTimer(time.Hour)
-	if !debounce.Stop() {
-		<-debounce.C
+	debounce := time.NewTimer(0)
+	debounce.Stop()
+	defer debounce.Stop()
+
+	lastChange := time.Now()
+	const idleAfter = 10 * time.Minute
+	roots := make(watchRoots, len(paths))
+	for _, path := range paths {
+		roots[filepath.Clean(path)] = ""
 	}
+	w.Sweeper.note("watch_error", nil)
 	for {
 		select {
 		case <-ctx.Done():
-			w.wait()
 			return nil
-		case e := <-f.Errors:
-			w.noteWatchError(e)
-		case ev := <-f.Events:
-			if ev.Name != "" {
-				if ev.Has(fsnotify.Create) {
-					info, err := os.Stat(ev.Name)
-					if err == nil && info.IsDir() {
-						w.noteWatchError(addWatchTree(f, ev.Name))
-					}
-				}
-				lastChange = time.Now()
-				debounce.Reset(2 * time.Second)
+		case err, ok := <-f.Errors:
+			if !ok {
+				return errors.New("filesystem watcher stopped")
 			}
+			// An overflow can hide directory creation, so rebuild watches.
+			w.Sweeper.note("watch_error", err.Error())
+			roots.invalidate()
+		case ev, ok := <-f.Events:
+			if !ok {
+				return errors.New("filesystem watcher stopped")
+			}
+			w.updateWatches(ctx, f, roots, ev)
+			if time.Since(lastChange) > idleAfter {
+				poll.Reset(active)
+			}
+			lastChange = time.Now()
+			debounce.Reset(2 * time.Second)
 		case <-debounce.C:
-			w.trigger(ctx)
+			trigger()
 		case now := <-poll.C:
-			if now.Sub(lastChange) <= 10*time.Minute || now.Sub(lastIdlePoll) >= idleEvery {
-				w.trigger(ctx)
-				if now.Sub(lastChange) > 10*time.Minute {
-					lastIdlePoll = now
-				}
+			w.restoreWatches(ctx, f, roots)
+			debounce.Stop()
+			trigger()
+			if now.Sub(lastChange) > idleAfter {
+				poll.Reset(idle)
+			} else {
+				poll.Reset(active)
 			}
 		}
 	}
+}
+
+func pollInterval(seconds int, fallback time.Duration) time.Duration {
+	if seconds <= 0 {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// Map each configured path to the actual directory receiving events.
+// An empty value means the watch must be retried on the next poll.
+type watchRoots map[string]string
+
+func (roots watchRoots) invalidate() {
+	for path := range roots {
+		roots[path] = ""
+	}
+}
+
+// A symlink can be retargeted without any event on the previous directory.
+// Keep watches shared by another configured root.
+func (roots watchRoots) detach(f *fsnotify.Watcher, path string) {
+	old := roots[path]
+	roots[path] = ""
+	if old == "" {
+		return
+	}
+	for _, dir := range f.WatchList() {
+		if underRoot(old, dir) && !roots.contains(dir) {
+			_ = f.Remove(dir)
+		}
+	}
+}
+
+func (roots watchRoots) contains(dir string) bool {
+	for _, target := range roots {
+		if target != "" && underRoot(target, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func underRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func (w *Watcher) updateWatches(ctx context.Context, f *fsnotify.Watcher, roots watchRoots, ev fsnotify.Event) {
+	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+		for path, target := range roots {
+			if target == ev.Name {
+				roots.detach(f, path)
+			}
+		}
+	}
+	if ev.Has(fsnotify.Create) {
+		if err := watchTree(ctx, f, ev.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			w.Sweeper.noteError(ctx, "watch_error", err)
+			roots.invalidate()
+		}
+	}
+}
+
+func (w *Watcher) restoreWatches(ctx context.Context, f *fsnotify.Watcher, roots watchRoots) {
+	var failures []error
+	retried := false
+	for root, watched := range roots {
+		target, err := filepath.EvalSymlinks(root)
+		if err == nil && target == watched {
+			continue
+		}
+		retried = true
+		roots.detach(f, root)
+		if err == nil {
+			err = watchTree(ctx, f, target)
+			if err == nil {
+				roots[root] = target
+			}
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = append(failures, err)
+		}
+	}
+	if retried {
+		w.Sweeper.noteError(ctx, "watch_error", errors.Join(failures...))
+	}
+}
+
+// Providers create new project and date directories throughout the daemon's
+// lifetime. Register directories only. fsnotify handles file events per platform.
+func watchTree(ctx context.Context, f *fsnotify.Watcher, root string) error {
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() {
+			return f.Add(path)
+		}
+		return nil
+	})
 }

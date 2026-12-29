@@ -1,6 +1,19 @@
 // Package normalizer implements Earwig's provider-independent transcript contract.
 package normalizer
 
+const (
+	SourceClaude = "claude-code-agent-sdk"
+	SourceCodex  = "codex-app-server"
+	SourceOMP    = "omp-session-file"
+)
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
 type Transcript struct {
 	SchemaVersion int            `json:"schema_version"`
 	Source        string         `json:"source"`
@@ -33,35 +46,20 @@ type Turn struct {
 	Error                 *any             `json:"error,omitempty"`
 }
 
-func makeTurn(id, status string, started, ended any, users, assistant, trajectory []map[string]any, errorValue *any) Turn {
-	var duration any
-	if started != nil && ended != nil {
-		duration = parseMS(ended, 0) - parseMS(started, 0)
-	}
-	return Turn{
-		ID:                    id,
-		Status:                status,
-		StartedAt:             started,
-		CompletedAt:           ended,
-		DurationMS:            duration,
-		UserMessages:          users,
-		AssistantMessages:     assistant,
-		FinalAnswer:           final(assistant, status),
-		Trajectory:            trajectory,
-		FollowingUserMessages: []map[string]any{},
-		Error:                 errorValue,
-	}
-}
-
 func str(m map[string]any, k string) string { x, _ := m[k].(string); return x }
 func arr(v any) []any                       { x, _ := v.([]any); return x }
 func obj(v any) map[string]any              { x, _ := v.(map[string]any); return x }
 
+func newTurn(id string) Turn {
+	return Turn{
+		ID:           id,
+		UserMessages: []map[string]any{}, AssistantMessages: []map[string]any{},
+		Trajectory: []map[string]any{}, FollowingUserMessages: []map[string]any{},
+	}
+}
+
 func link(turns []Turn) {
-	for i := range turns {
-		if i+1 >= len(turns) {
-			continue
-		}
+	for i := 0; i+1 < len(turns); i++ {
 		for _, m := range turns[i+1].UserMessages {
 			if m["synthetic"] == true {
 				continue

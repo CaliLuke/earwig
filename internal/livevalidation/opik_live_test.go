@@ -116,13 +116,13 @@ func TestV4PoisonedRowIsolation(t *testing.T) {
 	good := validationRow("good", time.Now().UnixMilli()+2000)
 	defer cleanupOpik(t, sourceProject, poison.TraceUUID)
 	defer cleanupOpik(t, targetProject, good.TraceUUID)
-	if err := (exporter.Opik{URL: opikURL(), ProjectName: sourceProject}).Export([]spool.Row{poison}); err != nil {
-		t.Fatal(err)
-	}
 	directory := t.TempDir()
 	spoolPath := filepath.Join(directory, "spool.sqlite")
 	s := openSpool(t, spoolPath)
 	insertRow(t, s, poison)
+	if err := (exporter.Opik{URL: opikURL(), ProjectName: sourceProject}).Publish(t.Context(), s, poison); err != nil {
+		t.Fatal(err)
+	}
 	insertRow(t, s, good)
 	sweeper := &daemon.Sweeper{Config: config.Config{OpikURL: opikURL(), OpikProject: targetProject}, Spool: s}
 	if err := sweeper.Sweep(context.Background(), daemon.SweepOptions{}); err != nil {
@@ -140,7 +140,7 @@ func TestV4PoisonedRowIsolation(t *testing.T) {
 	if !strings.Contains(failure.Error, "different project") || !strings.Contains(failure.Error, "opik_project") {
 		t.Fatalf("project mismatch is not actionable: %q", failure.Error)
 	}
-	configPath := writeConfig(t, directory, fmt.Sprintf("claude = false\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, opikURL(), targetProject))
+	configPath := writeConfig(t, directory, fmt.Sprintf("claude = false\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, opikURL(), targetProject))
 	status, exitCode := runBinary(t, configPath, "status")
 	if exitCode != 1 || !strings.Contains(status, "behind") || !strings.Contains(status, "pending") {
 		t.Fatalf("status did not expose poisoned row (exit %d): %s", exitCode, status)
@@ -160,7 +160,7 @@ func TestV4ExporterDownRecovery(t *testing.T) {
 	spoolPath := filepath.Join(directory, "spool.sqlite")
 	downURL := closedLoopbackURL(t)
 	configContents := func(endpoint string) string {
-		return fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\nclaude_helper = %q\n", workspace, spoolPath, endpoint, project, helper)
+		return fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\nclaude_helper = %q\n", workspace, spoolPath, endpoint, project, helper)
 	}
 	configPath := writeConfig(t, directory, configContents(downURL))
 	output, exitCode := runBinary(t, configPath, "sweep", "--provider", "claude")
@@ -212,11 +212,11 @@ func TestV4PruneProtectionAndFailClosed(t *testing.T) {
 	s := openSpool(t, spoolPath)
 	insertRow(t, s, keep)
 	insertRow(t, s, remove)
-	if err := exporter.Drain(s, exporter.Opik{URL: opikURL(), ProjectName: project}); err != nil {
+	if err := exporter.DrainContext(t.Context(), s, exporter.Opik{URL: opikURL(), ProjectName: project}); err != nil {
 		t.Fatal(err)
 	}
 	opikRequest(t, http.MethodPatch, "/api/v1/private/traces/"+keep.TraceUUID, map[string]any{"tags": []string{"promoted"}, "project_name": project})
-	configPath := writeConfig(t, directory, fmt.Sprintf("claude = false\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, opikURL(), project))
+	configPath := writeConfig(t, directory, fmt.Sprintf("claude = false\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, opikURL(), project))
 	output, exitCode := runBinary(t, configPath, "prune", "--older-than", "1h")
 	if exitCode != 0 {
 		t.Fatalf("prune exited %d: %s", exitCode, output)
@@ -232,7 +232,7 @@ func TestV4PruneProtectionAndFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := countTurns(t, s)
-	downConfig := fmt.Sprintf("claude = false\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, closedLoopbackURL(t), project)
+	downConfig := fmt.Sprintf("claude = false\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = %q\nopik_project = %q\n", spoolPath, closedLoopbackURL(t), project)
 	if err := os.WriteFile(configPath, []byte(downConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -281,4 +281,33 @@ func countTurns(t *testing.T, s *spool.Spool) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+func TestV4SelectedExportRespectsRetention(t *testing.T) {
+	requireOpik(t)
+	project := uniqueProject("manual")
+	then := time.Now().Add(-3 * time.Hour)
+	transcript := testTranscript(liveSessionID, "manual", "answer", then.UnixMilli())
+	id := traceIDFor(transcript)
+	defer cleanupOpik(t, project, id)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db")
+	store := openSpool(t, path)
+	if _, err := store.UpsertTranscript(transcript, then); err != nil {
+		t.Fatal(err)
+	}
+	cfg := writeConfig(t, dir, fmt.Sprintf("claude=false\ncodex=false\nomp=false\nspool_path=%q\njsondir=\"\"\nopik_url=%q\n", path, opikURL()))
+	out, code := runBinary(t, cfg, "export", "opik", "--url", opikURL(), "--project", project, "--session", liveSessionID)
+	if code != 0 {
+		t.Fatalf("selected export: %s", out)
+	}
+	if n, err := store.PendingCount("opik"); err != nil || n != 1 {
+		t.Fatalf("automatic queue changed: pending=%d err=%v", n, err)
+	}
+	_ = getTrace(t, id)
+	opikRequest(t, http.MethodPatch, "/api/v1/private/traces/"+id, map[string]any{"tags": []string{"kept"}, "project_name": project})
+	out, code = runBinary(t, cfg, "prune", "--older-than", "1h")
+	if code != 0 || countTurns(t, store) != 1 {
+		t.Fatalf("expected curated trace to survive: %s", out)
+	}
 }

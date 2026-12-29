@@ -43,7 +43,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 stage="$release_tmp/earwig_$version_number"
-mkdir -p "$stage" dist
+dist_dir=${EARWIG_DIST_DIR:-dist}
+mkdir -p "$stage" "$dist_dir"
 ldflags="-s -w -X main.version=$version -X main.commit=$commit -X main.buildDate=$build_date"
 CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$stage/earwig" ./cmd/earwig
 bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -57,10 +58,10 @@ fi
 mkdir -p "$release_tmp/empty-claude-config"
 CLAUDE_CONFIG_DIR="$release_tmp/empty-claude-config" "$stage/claude-reader" list >/dev/null
 
-tar -czf "dist/$artifact" -C "$release_tmp" "earwig_$version_number"
+tar -czf "$dist_dir/$artifact" -C "$release_tmp" "earwig_$version_number"
 if command -v sha256sum >/dev/null 2>&1; then
-	(cd dist && sha256sum "$artifact" > "$artifact.sha256")
+	(cd "$dist_dir" && sha256sum "$artifact" > "$artifact.sha256")
 else
-	(cd dist && shasum -a 256 "$artifact" > "$artifact.sha256")
+	(cd "$dist_dir" && shasum -a 256 "$artifact" > "$artifact.sha256")
 fi
-printf '%s\n' "dist/$artifact"
+printf '%s\n' "$dist_dir/$artifact"

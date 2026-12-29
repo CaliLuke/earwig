@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,13 +28,13 @@ func TestInstallRemoveRoundTripIsByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = installAt(path, "/opt/earwig"); err != nil {
+	if err = updateSettings(path, "/opt/earwig"); err != nil {
 		t.Fatal(err)
 	}
-	if err = installAt(path, "/opt/earwig"); err != nil {
+	if err = updateSettings(path, "/opt/earwig"); err != nil {
 		t.Fatal(err)
 	}
-	if err = removeAt(path); err != nil {
+	if err = updateSettings(path, ""); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.ReadFile(path)
@@ -58,7 +59,7 @@ func TestInvalidSettingsAreRefusedWithoutWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := sha256.Sum256([]byte(contents))
-			if err := installAt(path, "/opt/earwig"); err == nil {
+			if err := updateSettings(path, "/opt/earwig"); err == nil {
 				t.Fatal("invalid settings were accepted")
 			}
 			afterBytes, err := os.ReadFile(path)
@@ -73,6 +74,7 @@ func TestInvalidSettingsAreRefusedWithoutWrites(t *testing.T) {
 }
 
 func TestPublicSettingsPathCanBeConfinedToFixtureHome(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	want := filepath.Join(home, ".claude", "settings.json")
@@ -128,10 +130,10 @@ func TestInstallMergesAndRemoveIsSurgical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installAt(path, "/Applications/Earwig App/earwig"); err != nil {
+	if err := updateSettings(path, "/Applications/Earwig App/earwig"); err != nil {
 		t.Fatal(err)
 	}
-	if err := installAt(path, "/Applications/Earwig App/earwig"); err != nil {
+	if err := updateSettings(path, "/Applications/Earwig App/earwig"); err != nil {
 		t.Fatal(err)
 	}
 	installed := readObject(t, path)
@@ -152,7 +154,7 @@ func TestInstallMergesAndRemoveIsSurgical(t *testing.T) {
 	if err := os.WriteFile(path, b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeAt(path); err != nil {
+	if err := updateSettings(path, ""); err != nil {
 		t.Fatal(err)
 	}
 	removed := readObject(t, path)
@@ -176,13 +178,16 @@ func TestInstallMergesAndRemoveIsSurgical(t *testing.T) {
 
 func TestRemovePreservesOtherCommandsInSameGroup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
-	group := hookGroup("/usr/local/bin/earwig")
+	group, err := hookGroup("/usr/local/bin/earwig")
+	if err != nil {
+		t.Fatal(err)
+	}
 	group["hooks"] = append(group["hooks"].([]any), map[string]any{"type": "command", "command": "/opt/org/also-stop"})
 	x := map[string]any{"hooks": map[string]any{"Stop": []any{group}}}
 	if err := writeSettings(path, x); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeAt(path); err != nil {
+	if err := updateSettings(path, ""); err != nil {
 		t.Fatal(err)
 	}
 	got := stringMustJSON(t, readObject(t, path))
@@ -197,7 +202,7 @@ func TestInstallReplacesLegacyShellExpandedHook(t *testing.T) {
 	if err := writeSettings(path, legacy); err != nil {
 		t.Fatal(err)
 	}
-	if err := installAt(path, "/new/earwig"); err != nil {
+	if err := updateSettings(path, "/new/earwig"); err != nil {
 		t.Fatal(err)
 	}
 	got := stringMustJSON(t, readObject(t, path))
@@ -221,4 +226,85 @@ func stringMustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestSettingsPreserveForeignBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	original := `{ "env": {"n":9007199254740993}, "hooks": {
+ "Stop": [ {"matcher":"x","hooks":[]}, {"hooks":[{"type":"command","command":"other sweep --provider claude --session \"$CLAUDE_SESSION_ID\""}]} ],
+ "SessionStart":[] }, "theme":"dark" }`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []func() error{
+		func() error { return updateSettings(path, "") },
+		func() error { return updateSettings(path, "/opt/earwig") },
+		func() error { return updateSettings(path, "") },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte(ManagedArgument)) && string(data) != original {
+			t.Errorf("unrelated edits: %s", data)
+		}
+	}
+}
+
+func TestInstalledCommandPreservesExplicitConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	binary := filepath.Join(dir, "agent's $HOME helper")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n%s' \"$EARWIG_CONFIG\" \"$*\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, selector := range []string{"", "team's $HOME config.toml"} {
+		t.Setenv("EARWIG_CONFIG", selector)
+		preview, err := Preview(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = Install(binary); err != nil {
+			t.Fatal(err)
+		}
+		installed := readObject(t, SettingsPath())
+		var expected map[string]any
+		if err = json.Unmarshal([]byte(preview), &expected); err != nil {
+			t.Fatal(err)
+		}
+		if stringMustJSON(t, expected) != stringMustJSON(t, installed) || managedCount(installed) != len(events) {
+			t.Fatalf("installed hooks differ from preview: %s", preview)
+		}
+		stop := installed["hooks"].(map[string]any)["Stop"].([]any)[0].(map[string]any)
+		command := stop["hooks"].([]any)[0].(map[string]any)["command"].(string)
+		cmd := exec.Command("sh", "-c", command)
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"EARWIG_CONFIG=/runtime.toml"}
+		want := "/runtime.toml"
+		if selector != "" {
+			want = filepath.Join(dir, selector)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil || string(out) != want+"\nhook claude "+ManagedArgument {
+			t.Fatalf("got %q: %v", out, err)
+		}
+	}
+	if err := Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readObject(t, SettingsPath()); len(got) != 0 {
+		t.Fatalf("left installed hooks: %v", got)
+	}
+}
+
+func writeSettings(path string, x map[string]any) error {
+	data, err := json.MarshalIndent(x, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0600)
 }

@@ -1,8 +1,13 @@
 package normalizer
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
 
 const maxTextBytes = 512 * 1024
+const omittedBinary = "[BINARY PAYLOAD OMITTED]"
 
 var secretAssignment = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:password|passwd|secret|token|cookie|authorization|api[_-]?key|credential)[A-Za-z0-9_]*)=(?:'[^']*'|"[^"]*"|\S+)`)
 var authorization = regexp.MustCompile(`(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+`)
@@ -16,14 +21,13 @@ func capture() Capture { return Capture{"full", Redactions{true, "omitted"}} }
 
 func text(v any, limit int, marker string) string {
 	s, _ := v.(string)
-	if limit <= 0 {
-		limit = maxTextBytes
-	}
-	if len([]byte(s)) <= limit {
+	if len(s) <= limit {
 		return s
 	}
-	b := []byte(s)
-	return string(b[:limit]) + "\n[TRUNCATED BY " + marker + "]"
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "\n[TRUNCATED BY " + marker + "]"
 }
 
 func RedactCommand(v any, marker string) string {
@@ -43,6 +47,9 @@ func deep(v any, depth int, marker string) any {
 	}
 	switch x := v.(type) {
 	case string:
+		if strings.HasPrefix(x, "data:") && strings.Contains(x, ";base64,") {
+			return omittedBinary
+		}
 		return text(x, 64*1024, marker)
 	case []any:
 		o := make([]any, len(x))
@@ -51,15 +58,25 @@ func deep(v any, depth int, marker string) any {
 		}
 		return o
 	case map[string]any:
-		o := map[string]any{}
-		for k, v := range x {
-			o[k] = deep(v, depth+1, marker)
-		}
-		return o
+		return sanitizedObject(x, depth, marker)
 	default:
-		if v == nil {
-			return nil
-		}
 		return v
 	}
+}
+
+func sanitizedObject(x map[string]any, depth int, marker string) map[string]any {
+	out := make(map[string]any, len(x))
+	for key, value := range x {
+		command, isText := value.(string)
+		switch {
+		case key == "blob" && x["uri"] != nil,
+			key == "data" && (x["type"] == "image" || x["type"] == "audio" || x["type"] == "base64"):
+			out[key] = omittedBinary
+		case isText && (key == "command" || key == "cmd"):
+			out[key] = RedactCommand(command, marker)
+		default:
+			out[key] = deep(value, depth+1, marker)
+		}
+	}
+	return out
 }

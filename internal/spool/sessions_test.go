@@ -173,7 +173,7 @@ func TestListSessionsFiltersMinimumTurnsAndIndexedContent(t *testing.T) {
 	}
 	if _, err = s.db.Exec(`
 		INSERT INTO turns(trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms)
-		VALUES('trace-search','codex-app-server','session-with-content','turn-search','completed',1,2,'{"turn":{"user_messages":[{"content":"permission denied"}]}}','one',3)
+		VALUES('trace-search','codex-app-server','session-with-content','turn-search','completed',1,2,'{"turn":{"user_messages":[{"content":"permission denied 字句"}]}}','one',3)
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +185,11 @@ func TestListSessionsFiltersMinimumTurnsAndIndexedContent(t *testing.T) {
 	got, stats, err = s.ListSessions(SessionFilter{Search: "permission denied", Limit: 20})
 	if err != nil || stats.Total != 1 || len(got) != 1 || got[0].SessionID != "session-with-content" {
 		t.Fatalf("indexed search: stats=%#v sessions=%#v err=%v", stats, got, err)
+	}
+
+	got, stats, err = s.ListSessions(SessionFilter{Search: "字句", Limit: 20})
+	if err != nil || stats.Total != 1 || len(got) != 1 || got[0].SessionID != "session-with-content" {
+		t.Fatalf("short literal search: stats=%#v sessions=%#v err=%v", stats, got, err)
 	}
 
 	if _, err = s.db.Exec(`UPDATE turns SET payload_json='{"turn":{"final_answer":"network recovered"}}',content_hash='two' WHERE trace_uuid='trace-search'`); err != nil {

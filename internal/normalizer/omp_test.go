@@ -1,6 +1,7 @@
 package normalizer
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -22,7 +23,7 @@ func TestNormalizeOMPBuildsActiveBranchTurns(t *testing.T) {
 		map[string]any{"type": "custom_message", "id": "custom01", "parentId": "toolres1", "timestamp": "2026-09-03T10:00:05Z", "customType": "notice", "content": "notice", "display": true},
 		ompMessage("answer01", "custom01", "2026-09-03T10:00:06Z", map[string]any{"role": "assistant", "provider": "openai-codex", "model": "gpt-5.6-sol", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": "done"}}}),
 		map[string]any{"type": "compaction", "id": "compact1", "parentId": "answer01", "timestamp": "2026-09-03T10:00:07Z", "summary": "summary"},
-		ompMessage("user0002", "compact1", "2026-09-03T10:00:08Z", map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "again"}}}),
+		ompMessage("user0002", "compact1", "2026-09-03T10:00:08Z", map[string]any{"role": "user", "content": "again"}),
 		ompMessage("answer02", "user0002", "2026-09-03T10:00:09Z", map[string]any{"role": "assistant", "provider": "openai-codex", "model": "gpt-5.6-sol", "stopReason": "length", "errorMessage": "token limit", "content": []any{map[string]any{"type": "text", "text": "partial"}}}),
 	}
 
@@ -62,12 +63,58 @@ func TestNormalizeOMPBuildsActiveBranchTurns(t *testing.T) {
 	if strings.Contains(command, "secret") || command != "TOKEN=[REDACTED] echo ok" {
 		t.Fatalf("command was not redacted: %q", command)
 	}
-	if got := first.FollowingUserMessages[0]["id"]; got != "user0002" {
-		t.Fatalf("following user = %#v", first.FollowingUserMessages)
-	}
 	second := transcript.Turns[1]
+	want := []map[string]any{{"id": "user0002", "content": []map[string]any{{"type": "text", "text": "again"}}}}
+	if !reflect.DeepEqual(second.UserMessages, want) || !reflect.DeepEqual(first.FollowingUserMessages, want) {
+		t.Fatalf("string prompt = %#v, following user = %#v", second.UserMessages, first.FollowingUserMessages)
+	}
 	if second.Status != "failed" || second.FinalAnswer.(map[string]any)["text"] != "partial" || second.Error == nil {
 		t.Fatalf("second turn = %#v", second)
+	}
+}
+
+func TestNormalizeOMPAbortedWithErrorIsInterrupted(t *testing.T) {
+	entries := []any{
+		ompMessage("user", "", "", map[string]any{"role": "user", "content": "run"}),
+		ompMessage("answer", "user", "", map[string]any{
+			"role": "assistant", "stopReason": "aborted", "errorMessage": "aborted by user",
+			"content": []any{map[string]any{"type": "text", "text": "partial"}},
+		}),
+		ompMessage("retry", "answer", "", map[string]any{"role": "user", "content": "retry"}),
+	}
+	for _, end := range []int{2, 3} {
+		got, err := NormalizeOMP(nil, entries[:end], 0)
+		if err != nil || len(got.Turns) == 0 || got.Turns[0].Status != "interrupted" || got.Turns[0].FinalAnswer != nil {
+			t.Errorf("aborted turn with %d entries = %+v, error = %v", end, got.Turns, err)
+		}
+	}
+}
+
+func TestNormalizeOMPRejectsBrokenActiveChain(t *testing.T) {
+	for _, tc := range []struct{ parent, want string }{
+		{"missing", "missing parent"},
+		{"answer", "cycle"},
+	} {
+		entries := []any{
+			ompMessage("user", tc.parent, "", map[string]any{"role": "user"}),
+			ompMessage("answer", "user", "", map[string]any{"role": "assistant", "stopReason": "stop"}),
+		}
+		got, err := NormalizeOMP(nil, entries, 0)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || len(got.Turns) != 0 {
+			t.Errorf("parent %q returned turns %+v and error %v", tc.parent, got.Turns, err)
+		}
+	}
+}
+
+func TestNormalizeOMPIgnoresBrokenInactiveBranch(t *testing.T) {
+	entries := []any{
+		map[string]any{"id": "old", "parentId": "missing"},
+		map[string]any{"type": "message", "id": "user", "message": map[string]any{"role": "user"}},
+		ompMessage("answer", "user", "", map[string]any{"role": "assistant", "stopReason": "stop"}),
+	}
+	got, err := NormalizeOMP(nil, entries, 0)
+	if err != nil || len(got.Turns) != 1 || got.Turns[0].ID != "user" {
+		t.Fatalf("legacy root returned turns %+v and error %v", got.Turns, err)
 	}
 }
 

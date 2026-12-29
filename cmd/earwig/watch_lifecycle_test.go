@@ -47,7 +47,7 @@ func TestWatchSIGINTAndSIGTERMWaitForActiveChild(t *testing.T) {
 			spoolPath := filepath.Join(directory, "spool.sqlite")
 			configPath := filepath.Join(directory, "config.toml")
 			configBody := fmt.Sprintf(
-				"workspace_roots = [%q]\nclaude = true\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = \"\"\nclaude_helper = %q\n",
+				"workspace_roots = [%q]\nclaude = true\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = \"\"\nclaude_helper = %q\n",
 				workspace,
 				spoolPath,
 				helper,

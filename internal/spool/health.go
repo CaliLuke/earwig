@@ -1,7 +1,9 @@
 package spool
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -24,6 +26,20 @@ func (s *Spool) GetHealth(k string) (string, error) {
 	var v string
 	e := s.db.QueryRow(`SELECT value_json FROM health WHERE key=?`, k).Scan(&v)
 	return v, e
+}
+
+// HealthString returns an empty string for missing or cleared diagnostics.
+func (s *Spool) HealthString(key string) (string, error) {
+	raw, err := s.GetHealth(key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var value string
+	err = json.Unmarshal([]byte(raw), &value)
+	return value, err
 }
 
 func (s *Spool) Stats() (int, int, error) {

@@ -21,61 +21,155 @@ type SessionState struct {
 
 func hash(b []byte) string { x := sha256.Sum256(b); return hex.EncodeToString(x[:]) }
 
+const upsertTurn = `
+INSERT INTO turns(trace_uuid, provider, session_id, turn_id, turn_status,
+    started_at_ms, completed_at_ms, payload_json, content_hash, captured_at_ms)
+VALUES(?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(trace_uuid) DO UPDATE SET
+    provider=excluded.provider, session_id=excluded.session_id,
+    turn_id=excluded.turn_id, turn_status=excluded.turn_status,
+    started_at_ms=excluded.started_at_ms, completed_at_ms=excluded.completed_at_ms,
+    payload_json=excluded.payload_json, content_hash=excluded.content_hash,
+    captured_at_ms=excluded.captured_at_ms`
+
+const upsertSession = `
+INSERT INTO sessions(provider, session_id, cwd, summary, last_modified_ms,
+    last_swept_ms, compaction_count, gap_warned)
+VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(provider, session_id) DO UPDATE SET
+    cwd=excluded.cwd, summary=excluded.summary,
+    last_modified_ms=excluded.last_modified_ms,
+    last_swept_ms=excluded.last_swept_ms,
+    compaction_count=excluded.compaction_count,
+    gap_warned=MAX(sessions.gap_warned, excluded.gap_warned)
+WHERE excluded.last_swept_ms >= COALESCE(sessions.last_swept_ms,0)`
+
 func (s *Spool) UpsertTranscript(t normalizer.Transcript, now time.Time) (int, error) {
-	n := 0
+	return s.UpsertTranscriptWithGap(t, now, false)
+}
+
+// UpsertTranscriptWithGap commits the session checkpoint, sticky gap warning,
+// and changed turns together. Failed writes leave the whole session retryable.
+func (s *Spool) UpsertTranscriptWithGap(t normalizer.Transcript, now time.Time, gapped bool) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// A slow hook can finish after the daemon captured the same session.
+	// Keep turns only the older read saw (e.g. before compaction), but do
+	// not let it replace a more recent version or roll back the checkpoint.
+	stmt, err := tx.Prepare(upsertTurn + `
+ WHERE (turns.content_hash <> excluded.content_hash
+     OR turns.started_at_ms IS NOT excluded.started_at_ms
+     OR turns.completed_at_ms IS NOT excluded.completed_at_ms)
+ AND excluded.captured_at_ms >= COALESCE(turns.captured_at_ms,0) AND ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = stmt.Close() }()
 	sid, _ := t.Session["id"].(string)
-	fallback := normalizerTimestamp(t.Session["created_at"])
+	compactions, _ := t.Session["compactions"].([]any)
+	checkpoint, err := tx.Exec(upsertSession, t.Source, sid, t.Session["cwd"], sessionSummary(t.Session),
+		sessionLastModified(t), now.UnixMilli(), len(compactions), gapped)
+	if err != nil {
+		return 0, err
+	}
+	// An unchanged resweep advances the session clock but leaves individual
+	// captured_at timestamps untouched. A late read may only add missing rows.
+	fresh, err := checkpoint.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	fallback := normalizer.TimestampMS(t.Session["created_at"], 0)
+	payload := TurnPayload{SchemaVersion: t.SchemaVersion, Source: t.Source, Capture: t.Capture, Session: sessionHeader(t.Session)}
+	var changed int64
 	for _, turn := range t.Turns {
 		if turn.Status != "completed" && turn.Status != "failed" {
 			continue
 		}
-		p := TurnPayload{
-			SchemaVersion: t.SchemaVersion,
-			Source:        t.Source,
-			Capture:       t.Capture,
-			Session:       sessionHeader(t.Session),
-			Turn:          turn,
+		payload.Turn = turn
+		b, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return 0, marshalErr
 		}
-		b, e := json.Marshal(p)
-		if e != nil {
-			return n, e
+		id, idErr := captureID(tx, t.Source, sid, turn, fallback)
+		if idErr != nil {
+			return 0, idErr
 		}
-		id := traceID(t.Source, sid, turn, fallback)
-		h := hash(b)
-		r, e := s.db.Exec(`INSERT INTO turns(trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trace_uuid) DO UPDATE SET payload_json=excluded.payload_json,content_hash=excluded.content_hash,captured_at_ms=excluded.captured_at_ms,turn_status=excluded.turn_status WHERE turns.content_hash<>excluded.content_hash`, id, t.Source, sid, turn.ID, turn.Status, normalizerTimestamp(turn.StartedAt), normalizerTimestamp(turn.CompletedAt), string(b), h, now.UnixMilli())
-		if e != nil {
-			return n, e
+		result, writeErr := stmt.Exec(id, t.Source, sid, turn.ID, turn.Status,
+			normalizer.TimestampMS(turn.StartedAt, 0), normalizer.TimestampMS(turn.CompletedAt, 0),
+			string(b), hash(b), now.UnixMilli(), fresh > 0)
+		if writeErr != nil {
+			return 0, writeErr
 		}
-		x, _ := r.RowsAffected()
-		n += int(x)
+		n, countErr := result.RowsAffected()
+		if countErr != nil {
+			return 0, countErr
+		}
+		changed += n
 	}
-	_, e := s.db.Exec(`INSERT INTO sessions(provider,session_id,cwd,summary,last_modified_ms,last_swept_ms,compaction_count) VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,session_id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,last_modified_ms=excluded.last_modified_ms,last_swept_ms=excluded.last_swept_ms,compaction_count=excluded.compaction_count`, t.Source, sid, t.Session["cwd"], sessionSummary(t.Session), sessionLastModified(t), now.UnixMilli(), lenAny(t.Session["compactions"]))
-	return n, e
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(changed), nil
 }
 
-// StoreRow persists a fully formed durable row. It is used at import and
-// validation boundaries where the canonical trace identity is already known.
+// StoreRow persists a fully formed row whose canonical identity is already known.
 func (s *Spool) StoreRow(row Row) error {
-	_, err := s.db.Exec(`INSERT INTO turns(trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trace_uuid) DO UPDATE SET provider=excluded.provider,session_id=excluded.session_id,turn_id=excluded.turn_id,turn_status=excluded.turn_status,started_at_ms=excluded.started_at_ms,completed_at_ms=excluded.completed_at_ms,payload_json=excluded.payload_json,content_hash=excluded.content_hash,captured_at_ms=excluded.captured_at_ms`, row.TraceUUID, row.Provider, row.SessionID, row.TurnID, row.Status, row.StartedMS, row.CompletedMS, row.Payload, row.Hash, row.CapturedMS)
+	_, err := s.db.Exec(upsertTurn, row.TraceUUID, row.Provider, row.SessionID, row.TurnID,
+		row.Status, row.StartedMS, row.CompletedMS, row.Payload, row.Hash, row.CapturedMS)
 	return err
+}
+
+const turnColumns = `t.trace_uuid, t.provider, t.session_id, t.turn_id, t.turn_status,
+    t.started_at_ms, t.completed_at_ms, t.payload_json, t.content_hash, t.captured_at_ms`
+
+func (r *Row) scan(src rowScanner) error {
+	return src.Scan(&r.TraceUUID, &r.Provider, &r.SessionID, &r.TurnID, &r.Status,
+		&r.StartedMS, &r.CompletedMS, &r.Payload, &r.Hash, &r.CapturedMS)
 }
 
 func (s *Spool) Turn(traceID string) (Row, bool, error) {
 	var row Row
-	err := s.db.QueryRow(`SELECT trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms FROM turns WHERE trace_uuid=?`, traceID).Scan(&row.TraceUUID, &row.Provider, &row.SessionID, &row.TurnID, &row.Status, &row.StartedMS, &row.CompletedMS, &row.Payload, &row.Hash, &row.CapturedMS)
+	err := row.scan(s.db.QueryRow("SELECT "+turnColumns+" FROM turns t WHERE t.trace_uuid=?", traceID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Row{}, false, nil
 	}
 	return row, err == nil, err
 }
 
+// Older captures used Unix seconds for Codex and the session fallback for
+// timestamps without a zone. Preserve those trace IDs when correcting times.
+func captureID(tx *sql.Tx, source, sessionID string, turn normalizer.Turn, fallback int64) (string, error) {
+	id := traceID(source, sessionID, turn, fallback)
+	if source == normalizer.SourceCodex {
+		if id == turn.ID {
+			return id, nil
+		}
+	} else if stamp, ok := turn.StartedAt.(string); ok {
+		// The common RFC3339 case already used the same timestamp.
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+			return id, nil
+		}
+	}
+	var previous string
+	err := tx.QueryRow(`SELECT trace_uuid FROM turns
+		WHERE provider=? AND session_id=? AND turn_id=? ORDER BY captured_at_ms DESC LIMIT 1`,
+		source, sessionID, turn.ID).Scan(&previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return id, nil
+	}
+	return previous, err
+}
+
 func traceID(source, sessionID string, turn normalizer.Turn, fallback int64) string {
-	if source == "codex-app-server" {
+	if source == normalizer.SourceCodex {
 		if native, ok := nativeCodexTraceID(turn.ID); ok {
 			return native
 		}
 	}
-	provider := map[string]string{"claude-code-agent-sdk": "claude-code", "codex-app-server": "codex", "omp-session-file": "omp"}[source]
+	provider := map[string]string{normalizer.SourceClaude: "claude-code", normalizer.SourceCodex: "codex", normalizer.SourceOMP: "omp"}[source]
 	return normalizer.TraceID(provider, sessionID, turn, fallback)
 }
 
@@ -105,39 +199,38 @@ func sessionSummary(session map[string]any) any {
 }
 
 func sessionLastModified(t normalizer.Transcript) int64 {
-	if t.Source == "codex-app-server" {
+	if t.Source == normalizer.SourceCodex {
 		return sessionTimestamp(t.Source, t.Session["updated_at"])
 	}
-	return sessionTimestamp(t.Source, t.Session["last_modified"])
+	return normalizer.TimestampMS(t.Session["last_modified"], 0)
 }
 
-// SessionNeedsSweep is the read planner. Unknown timestamps are read
-// conservatively; known sessions are read only after their provider-reported
-// mtime advances.
+// SessionNeedsSweep skips unchanged sessions once the provider timestamp
+// can reliably distinguish the next update.
 func (s *Spool) SessionNeedsSweep(provider, sessionID string, lastModified any) (bool, error) {
 	candidate := sessionTimestamp(provider, lastModified)
 	if candidate <= 0 {
 		return true, nil
 	}
-	var stored int64
-	err := s.db.QueryRow(`SELECT last_modified_ms FROM sessions WHERE provider=? AND session_id=?`, provider, sessionID).Scan(&stored)
+	var stored, swept int64
+	err := s.db.QueryRow(`SELECT COALESCE(last_modified_ms,0), COALESCE(last_swept_ms,0) FROM sessions WHERE provider=? AND session_id=?`, provider, sessionID).Scan(&stored, &swept)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return candidate > stored, nil
+	// A Codex read can observe an in-progress turn in the same timestamp
+	// bucket as its completion. Recheck until a read starts past that second.
+	return candidate > stored || (provider == normalizer.SourceCodex &&
+		candidate == stored && swept/1000 <= candidate/1000), nil
 }
 
 func sessionTimestamp(provider string, value any) int64 {
-	timestamp := normalizerTimestamp(value)
-	// Codex app-server numeric timestamps are Unix seconds. The spool schema
-	// and Claude helper both use milliseconds.
-	if provider == "codex-app-server" && timestamp > 0 && timestamp < 100000000000 {
-		return timestamp * 1000
+	if provider == normalizer.SourceCodex {
+		value = normalizer.CodexTime(value)
 	}
-	return timestamp
+	return normalizer.TimestampMS(value, 0)
 }
 
 func (s *Spool) Session(provider, sessionID string) (SessionState, bool, error) {
@@ -149,31 +242,4 @@ func (s *Spool) Session(provider, sessionID string) (SessionState, bool, error) 
 	}
 	state.GapWarned = gapWarned != 0
 	return state, err == nil, err
-}
-
-func (s *Spool) MarkGapWarned(provider, sessionID string) error {
-	_, err := s.db.Exec(`UPDATE sessions SET gap_warned=1 WHERE provider=? AND session_id=?`, provider, sessionID)
-	return err
-}
-
-func normalizerTimestamp(v any) int64 {
-	switch x := v.(type) {
-	case float64:
-		return int64(x)
-	case int64:
-		return x
-	case string:
-		z, e := time.Parse(time.RFC3339Nano, x)
-		if e == nil {
-			return z.UnixMilli()
-		}
-	}
-	return 0
-}
-
-func lenAny(v any) int {
-	if a, ok := v.([]any); ok {
-		return len(a)
-	}
-	return 0
 }
