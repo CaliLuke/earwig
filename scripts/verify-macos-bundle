@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+	amd64) arch=x86_64 ;;
+	arm64) arch=arm64 ;;
+	*) exit 2 ;;
+esac
+for executable in "$2/earwig" "$2/claude-reader"; do
+	lipo "$executable" -verify_arch "$arch"
+	codesign --verify "$executable"
+done

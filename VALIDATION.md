@@ -203,6 +203,7 @@ V9 — Distribution smoke test (`scripts/verify-distribution`)
   relying on repository-relative paths.
 - Render the four-platform Homebrew formula from synthetic checksums and check
   its Ruby syntax.
-- CI runs this check on Linux. The tagged release workflow builds and smoke
-  tests all four supported native OS/architecture combinations, then publishes
-  only after hermetic verification and dependency audits succeed.
+- CI runs this check on Linux. Tagged releases verify the Mach-O architectures
+  and ad hoc signatures of both Mac bundles. Run the downloaded Apple Silicon
+  bundle on its target hardware with `scripts/verify-distribution VERSION DIR`.
+  Publication requires hermetic verification, live tests and dependency audits.

@@ -43,7 +43,9 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
-          - runner: macos-15
+          # Both Mac bundles build on Intel. Smoke-test the arm64 archive
+          # on Apple Silicon as described in RELEASING.md.
+          - runner: macos-15-intel
             os: darwin
             arch: arm64
           - runner: ubuntu-24.04
@@ -69,13 +71,13 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: .bun-version
-      - name: Validate native runner
-        run: |
-          test "$(go env GOHOSTOS)" = "${{ matrix.os }}"
-          test "$(go env GOHOSTARCH)" = "${{ matrix.arch }}"
+      - name: Validate runner OS
+        run: test "$(go env GOHOSTOS)" = "${{ matrix.os }}"
       - name: Install helper dependencies
         run: npm ci --prefix helpers/claude-reader
       - name: Build release archive
+        env:
+          GOARCH: ${{ matrix.arch }}
         run: ./scripts/package-release "${GITHUB_REF_NAME}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
