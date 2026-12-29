@@ -3,108 +3,110 @@ package spool
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"os"
+	"syscall"
 	"time"
 )
 
-func (s *Spool) queryRows(query string, args ...any) ([]Row, error) {
-	rows, e := s.db.Query(query, args...)
-	if e != nil {
-		return nil, e
+var ErrExportsBusy = errors.New("an export or prune is already running")
+
+// LockExports serializes publication and pruning across hooks, sweeps and
+// the daemon without holding a database transaction during network I/O.
+// Contention must not make a hook wait behind a long export.
+func (s *Spool) LockExports() (release func(), err error) {
+	file, err := os.OpenFile(s.path+".export.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: %w", ErrExportsBusy, err)
+		}
+		return nil, fmt.Errorf("cannot lock spool for export or prune: %w", err)
+	}
+	return func() { _ = file.Close() }, nil
+}
+
+// WalkRows streams a chronological snapshot. The visitor must not call back
+// into this spool while the cursor is open on its single connection.
+func (s *Spool) WalkRows(visit func(Row) error) (int, error) {
+	count := 0
+	err := s.visitRows(func(row Row) error {
+		if err := visit(row); err != nil {
+			return err
+		}
+		count++
+		return nil
+	}, "SELECT "+turnColumns+" FROM turns t ORDER BY t.started_at_ms,t.trace_uuid")
+	return count, err
+}
+
+func (s *Spool) visitRows(visit func(Row) error, query string, args ...any) error {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = rows.Close() }()
-	out := []Row{}
 	for rows.Next() {
 		var r Row
-		if e = scanRow(rows, &r); e != nil {
-			return nil, e
+		if err = r.scan(rows); err != nil {
+			return err
 		}
-		out = append(out, r)
+		if err = visit(r); err != nil {
+			return err
+		}
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+const pendingTurns = ` FROM turns t INDEXED BY turns_export_candidates
+LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=?
+WHERE (e.trace_uuid IS NULL OR e.content_hash<>t.content_hash)`
+
+const excludeQuarantined = `
+AND NOT EXISTS (
+    SELECT 1 FROM export_failures f
+    WHERE f.trace_uuid=t.trace_uuid AND f.exporter=? AND f.target_key=?
+      AND f.content_hash=t.content_hash AND f.permanent=1
+)`
+
+func (s *Spool) queryRows(query string, args ...any) ([]Row, error) {
+	var out []Row
+	err := s.visitRows(func(row Row) error {
+		out = append(out, row)
+		return nil
+	}, query, args...)
+	return out, err
+}
+
+// RowsForSession is independent of automatic delivery checkpoints.
+func (s *Spool) RowsForSession(provider, sessionID string) ([]Row, error) {
+	return s.queryRows("SELECT "+turnColumns+` FROM turns t
+		WHERE t.provider=? AND t.session_id=? ORDER BY t.started_at_ms,t.trace_uuid`, provider, sessionID)
+}
+
+// Filter and limit using only the covering index before reading large payloads.
+func (s *Spool) pending(filter string, args ...any) ([]Row, error) {
+	return s.queryRows(`WITH candidates AS MATERIALIZED (
+		SELECT t.rowid`+pendingTurns+filter+` ORDER BY t.started_at_ms,t.trace_uuid LIMIT ?
+	) SELECT `+turnColumns+` FROM candidates c JOIN turns t ON t.rowid=c.rowid
+	ORDER BY t.started_at_ms,t.trace_uuid`, args...)
 }
 
 func (s *Spool) Pending(exporter string, limit int) ([]Row, error) {
-	return s.queryRows(`
-		WITH candidates AS MATERIALIZED (
-			SELECT t.rowid
-			FROM turns t INDEXED BY turns_export_candidates
-			LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=?
-			WHERE e.trace_uuid IS NULL OR e.content_hash<>t.content_hash
-			ORDER BY t.started_at_ms, t.trace_uuid LIMIT ?
-		)
-		SELECT t.trace_uuid,t.provider,t.session_id,t.turn_id,t.turn_status,t.started_at_ms,t.completed_at_ms,t.payload_json,t.content_hash,t.captured_at_ms
-		FROM candidates c JOIN turns t ON t.rowid=c.rowid
-		ORDER BY t.started_at_ms, t.trace_uuid`, exporter, limit)
+	return s.pending("", exporter, limit)
 }
 
-// RowsForSession returns all captured turns for one provider session in
-// chronological order. It does not consult or mutate automatic exporter
-// checkpoints, which keeps explicit selective exports independent.
-func (s *Spool) RowsForSession(provider, sessionID string) ([]Row, error) {
-	return s.queryRows(`
-		SELECT trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms
-		FROM turns
-		WHERE provider=? AND session_id=?
-		ORDER BY started_at_ms, trace_uuid
-	`, provider, sessionID)
-}
-
-// WalkRows visits every captured turn in chronological order without loading
-// the complete spool into memory. The returned count includes successful visits.
-func (s *Spool) WalkRows(visit func(Row) error) (int, error) {
-	rows, err := s.db.Query(`
-		SELECT trace_uuid,provider,session_id,turn_id,turn_status,started_at_ms,completed_at_ms,payload_json,content_hash,captured_at_ms
-		FROM turns
-		ORDER BY started_at_ms, trace_uuid
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = rows.Close() }()
-	count := 0
-	for rows.Next() {
-		var row Row
-		if err = scanRow(rows, &row); err != nil {
-			return count, err
-		}
-		if err = visit(row); err != nil {
-			return count, err
-		}
-		count++
-	}
-	return count, rows.Err()
-}
-
-func scanRow(scanner rowScanner, row *Row) error {
-	return scanner.Scan(
-		&row.TraceUUID, &row.Provider, &row.SessionID, &row.TurnID, &row.Status,
-		&row.StartedMS, &row.CompletedMS, &row.Payload, &row.Hash, &row.CapturedMS,
-	)
-}
-
-// PendingFor excludes only permanent failures for the same payload and
-// exporter target. A content change or target configuration change makes the
-// row eligible automatically. Materialize only the eligible row IDs first so
-// SQLite reads payloads after filtering and limiting, never during planning.
+// PendingFor excludes only permanent failures for the same payload and target.
 func (s *Spool) PendingFor(exporter, targetKey string, limit int) ([]Row, error) {
-	return s.queryRows(`
-		WITH candidates AS MATERIALIZED (
-			SELECT t.rowid
-			FROM turns t INDEXED BY turns_export_candidates
-			LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=?
-			LEFT JOIN export_failures f ON f.trace_uuid=t.trace_uuid AND f.exporter=?
-			WHERE (e.trace_uuid IS NULL OR e.content_hash<>t.content_hash)
-				AND NOT (COALESCE(f.permanent,0)=1 AND f.content_hash=t.content_hash AND f.target_key=?)
-			ORDER BY t.started_at_ms, t.trace_uuid LIMIT ?
-		)
-		SELECT t.trace_uuid,t.provider,t.session_id,t.turn_id,t.turn_status,t.started_at_ms,t.completed_at_ms,t.payload_json,t.content_hash,t.captured_at_ms
-		FROM candidates c JOIN turns t ON t.rowid=c.rowid
-		ORDER BY t.started_at_ms, t.trace_uuid`, exporter, exporter, targetKey, limit)
+	return s.pending(excludeQuarantined, exporter, exporter, targetKey, limit)
 }
 
 func (s *Spool) PendingCount(exporter string) (int, error) {
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM turns t LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=? WHERE e.trace_uuid IS NULL OR e.content_hash<>t.content_hash`, exporter).Scan(&count)
+	err := s.db.QueryRow("SELECT COUNT(*)"+pendingTurns, exporter).Scan(&count)
 	return count, err
 }
 
@@ -134,21 +136,21 @@ func (s *Spool) RecordExportFailure(exporter, targetKey string, row Row, err err
 	return e
 }
 
-func (s *Spool) ActivePermanentFailures(exporter, targetKey string, limit int) ([]ExportFailure, error) {
-	rows, err := s.db.Query(`SELECT f.trace_uuid,f.error FROM export_failures f JOIN turns t ON t.trace_uuid=f.trace_uuid LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=f.exporter WHERE f.exporter=? AND f.target_key=? AND f.permanent=1 AND f.content_hash=t.content_hash AND (e.trace_uuid IS NULL OR e.content_hash<>t.content_hash) ORDER BY f.failed_at_ms DESC LIMIT ?`, exporter, targetKey, limit)
+func (s *Spool) LatestQuarantine(exporter, targetKey string) (*ExportFailure, error) {
+	failure := ExportFailure{Permanent: true}
+	err := s.db.QueryRow(`SELECT f.trace_uuid, f.error FROM export_failures f
+		JOIN turns t ON t.trace_uuid=f.trace_uuid
+		LEFT JOIN exports e ON e.trace_uuid=t.trace_uuid AND e.exporter=f.exporter
+		WHERE f.exporter=? AND f.target_key=? AND f.permanent=1
+		  AND f.content_hash=t.content_hash AND (e.trace_uuid IS NULL OR e.content_hash<>t.content_hash)
+		ORDER BY f.failed_at_ms DESC LIMIT 1`, exporter, targetKey).Scan(&failure.TraceUUID, &failure.Error)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	failures := []ExportFailure{}
-	for rows.Next() {
-		var failure ExportFailure
-		if err = rows.Scan(&failure.TraceUUID, &failure.Error); err != nil {
-			return nil, err
-		}
-		failures = append(failures, failure)
-	}
-	return failures, rows.Err()
+	return &failure, nil
 }
 
 func (s *Spool) ExportedAt(traceID, exporter string) (int64, bool, error) {

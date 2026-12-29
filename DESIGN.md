@@ -90,7 +90,8 @@ OMP documented JSONL reader
   session APIs are exercised through the hermetic end-to-end suite after every
   clean `npm ci`.
 - Codex needs no helper: app-server speaks JSON-RPC over stdio
-  (`initialize`, `thread/list`, `thread/read`), which Go handles natively.
+  (`initialize`, `thread/list`, `thread/read`, `thread/turns/list`, and
+  `thread/items/list`), which Go handles natively.
 - OMP needs no helper or subprocess. The Go reader scans valid session headers
   under `omp_sessions_path` and follows the active `parentId` branch.
 - Distribution: the brew formula ships the Go binary plus the helper as a
@@ -154,10 +155,10 @@ A **sweep** is the only unit of work; every trigger funnels into it:
 4. Drain unexported/stale-hash rows to enabled exporters.
 5. Update checkpoint state and health.
 
-Sweeps are serialized; a trigger during a sweep marks it dirty and exactly one
-follow-up sweep runs. Every step is idempotent, so overlapping trigger causes
-are harmless. State is a cache: deleting the spool costs one catch-up sweep
-and zero duplicates downstream (deterministic IDs).
+The daemon serializes its sweeps. Hooks and manual sweeps can run in other
+processes. Each session checkpoint, gap warning and its turns commit together.
+A late read may add missing turns but cannot overwrite a newer checkpoint.
+The spool may contain the only surviving copy of pre-compaction turns.
 
 ### Triggers, tightest guarantee first
 
@@ -184,8 +185,9 @@ which reads the documented hook JSON from stdin, validates `session_id` and
 the optional absolute `cwd`, and runs a targeted sweep in-process. Hooks with
 `cwd` read that session directly through the SDK instead of enumerating every
 session. Workspace-root filtering still applies; older payloads without `cwd`
-retain the global lookup. Capture and export finish synchronously before the
-hook returns. Session IDs and paths are never shell-expanded or
+retain the global lookup. The hook commits capture synchronously and attempts export before
+returning. When another process owns the export lock, pending turns wait for
+the next sweep. Session IDs and paths are never shell-expanded or
 interpolated into commands, and the hook entrypoint always exits 0 so a broken
 capture path can never block the user's session.
 The default (no hooks) still works through fs events and polling.
@@ -215,6 +217,7 @@ exports(trace_uuid, exporter, exported_at_ms, content_hash,
 export_failures(trace_uuid, exporter, target_key, failed_at_ms,
                 content_hash, error, permanent,
                 PRIMARY KEY (trace_uuid, exporter));
+opik_receipts(trace_uuid, endpoint, pending, PRIMARY KEY (trace_uuid, endpoint));
 health(key PRIMARY KEY, value_json);
 ```
 
@@ -223,27 +226,37 @@ Each `payload_json` is a per-turn envelope (`schema_version`, `source`,
 whole transcript. Opening an older spool migrates legacy whole-transcript rows
 in bounded batches.
 
-Each process uses one SQLite connection in WAL mode with a 5-second
-`busy_timeout`. A hook sweep racing the daemon therefore waits for the active
-writer instead of losing the PreCompact checkpoint to `database is locked`.
+An initialization lock serializes WAL setup and migrations. Each SQLite
+connection sets a five-second busy timeout before its first query. Write
+transactions use `BEGIN IMMEDIATE` to reserve the writer before reading
+state that another hook could invalidate.
 
-Exporters re-export rows whose stored hash differs from the export record.
-The spool retains everything until `earwig prune --older-than <dur>`. Before
-deleting Opik-exported rows, prune reads their current upstream tags and keeps
-traces tagged `kept` or `promoted`; an unavailable/misconfigured Opik aborts
-the prune rather than guessing.
+Automatic delivery checkpoints track the last successful hash per turn and
+exporter. Manual snapshots leave those checkpoints alone. An advisory lock
+serializes publication and pruning across processes without holding a SQLite
+transaction over network I/O.
+
+Both explicit and automatic Opik exports record intent before sending.
+An interrupted or uncertain first delivery keeps the turn protected until
+a successful retry. Before deleting old
+turns, prune checks the configured server for `kept` and `promoted` tags. It
+retains turns delivered elsewhere without contacting historical endpoints.
+Legacy automatic checkpoints lack an endpoint and require the configured
+server. Failed verification or a changed receipt snapshot aborts deletion.
 
 Exporters
 ---------
 
-An exporter is a Go interface: `Export(batch []Turn) error` plus a health
-check; failures mark the exporter `behind` and the sweep continues. Built-in:
+Each exporter names its destination and implements `Publish(ctx, spool, row)`.
+A drain processes up to 500 rows in pages of 25. It checkpoints successful
+writes even if a later row fails. Permanent errors quarantine the specific
+payload and destination. Transient errors stop that drain until the next sweep.
 
 - **opik** — accepts local or remote HTTP(S) endpoints, including Tailscale IP
   and MagicDNS names, while rejecting embedded URL credentials and unsupported
   schemes. For example, `opik_url = "http://opik.my-tailnet.ts.net:5173"`.
   It creates traces by stable ID and, on the
-  pinned Opik 2.1.31 duplicate-ID conflict, updates them through
+  pinned Opik 2.2.52 duplicate-ID conflict, updates them through
   `PATCH /traces/{id}`. User messages map to Opik `input`; assistant messages
   and final answer map to `output`; trajectory, redirect evidence, capture
   policy, and source identity stay in `metadata`. Project name is configurable
@@ -254,7 +267,7 @@ check; failures mark the exporter `behind` and the sweep continues. Built-in:
   or another importer's review labels. It never adds anything to annotation
   queues — curation (promote/discard) belongs to the consuming workflow or the
   Opik UI.
-- **jsondir** — writes normalized transcripts under a directory tree; the
+- **jsondir** — atomically replaces one JSON file per turn under the output root; the
   zero-infrastructure default for new users.
 
 Compaction gap detection
@@ -275,7 +288,7 @@ Commands and process model
 --------------------------
 
 - `earwig sweep [--session <id>] [--provider codex|claude|omp]` — one
-  sweep; also what hooks call; works with the daemon stopped.
+  sweep. Provider failures exit 1. Export outages leave captured turns queued.
 - `earwig watch` — foreground daemon; single instance via exclusive
   OS advisory lock next to the spool (second invocation exits 2 with holder
   PID; lock ownership is released automatically if the process dies).
@@ -285,12 +298,12 @@ Commands and process model
   install-time `PATH` so the helper, `node` (development), and `codex` resolve
   in the service environment.
 - `earwig doctor` — preflight the platform, config, roots, helper, provider
-  commands, and output paths without opening or changing the spool.
+  commands, and output paths. Read existing spool diagnostics in read-only mode.
 - `earwig version` — report version, source commit, and build timestamp from
   release-time linker metadata.
 - `earwig status` — running state, last poll, last successful sweep,
   sessions tracked, turns captured (total / 24 h), exporter lag, compactions
-  observed, gap warnings. Exit 1 when behind or gapped; `--json` provides a
+  observed, gap warnings. Exit 1 for capture errors, watcher errors, lag or gaps. `--json` provides a
   stable machine-readable representation.
 - `earwig sessions` — recent captured-session metadata ordered by provider
   activity time. The default human view prioritizes project, title, turn count,
@@ -303,48 +316,32 @@ Commands and process model
   warnings without changing captured content.
   Codex numeric activity timestamps are normalized from Unix seconds into the
   spool's millisecond convention.
-- `earwig stop`, `earwig prune`, `earwig export --dir …`.
+- `earwig stop` signals the lock holder. `earwig prune` applies retention checks.
+- `earwig export --dir …` captures first unless given `--stored-only`, then
+  streams a complete snapshot. `earwig export opik` resolves every session
+  selector before sending any turns.
 - The public command tree uses Cobra for grouped help, nested commands, POSIX
   flags, required-flag validation, typo suggestions, and shell completion.
 - Config: `~/.config/earwig/config.toml` — workspace roots (default:
   the user's home-scoped provider dirs, i.e. all projects), enabled
   providers/exporters, cadences, capture policy, `spool_path`, `opik_project`,
   and helper path. Relative configured paths resolve from the config file;
-  `$CODEX_HOME` controls the watched Codex sessions directory. Every setting
-  has a working default; a missing config file is not an error.
+  `$CODEX_HOME` controls the watched Codex sessions directory. An absent
+  default file selects built-in defaults. An explicit `EARWIG_CONFIG` must
+  exist. Unknown keys, empty root paths and invalid poll durations fail loading.
 
 Child-process ownership invariant
 ---------------------------------
 
-The watcher has exactly one sweep worker. File events and poll ticks can arrive
-during a sweep. These events set one dirty bit. The current worker consumes the
-bit. Then it performs the next sweep. No restart path replaces the worker or a
-provider handle.
+The watcher has one sweep worker and a one-slot queue. Events arriving during
+a sweep request one follow-up. Cancellation stops new work and joins the
+worker before releasing the lock and closing SQLite.
 
-On watcher cancellation, the event loop creates no new work. It joins the
-worker. Then it releases the daemon lock and returns.
-
-Every successful provider `Start` transfers ownership of that child to one
-provider lifecycle object. That object has one `Wait` owner. It reports closure
-only after the child terminates and `Wait` completes.
-Natural exit, request failure, timeout, cancellation, restart, SIGINT,
-SIGTERM, and normal close all converge on the same waiter. A failed `Start`
-creates no ownership obligation.
-
-For the stdio Codex provider, the lifecycle object drains stdout. Then its sole
-waiter calls `Wait`. Provider work and process cleanup stay on the sweep worker.
-Thus, the watcher remains responsive.
-
-The macOS zombie leak violated this invariant: `CodexClient.Close` killed each
-`codex app-server` child and waited for stdout EOF, but never called
-`exec.Cmd.Wait`. Every Codex sweep therefore left one exited direct child
-owned by the long-running watcher. The fixed lifecycle has no compatibility
-path that can terminate a started Codex child without passing through its
-single waiter.
-
-Session IDs are validated (`^[0-9a-fA-F-]{36}$` UUID shape for Claude;
-`[A-Za-z0-9_-]{8,128}` for Codex thread IDs) and passed as argv everywhere —
-no shell interpolation of IDs or paths.
+Every started provider process has a single owner responsible for calling
+`Wait`. Cancellation kills the helper process group. Claude drains stdout
+before waiting. Codex bounds request time and closes a failed transport.
+The next eligible thread gets one reconnect attempt per sweep. Provider IDs
+are validated before use and passed as arguments or JSON values.
 
 Error handling
 --------------
@@ -363,30 +360,18 @@ Error handling
 - **Contract drift** (helper/SDK or app-server schema surprise): fail loud,
   stop sweeping that provider, report in `status`. Never fall back to raw
   session-file parsing.
-- **Spool corruption:** move the file aside; startup catch-up rebuilds from
-  what providers still expose; deterministic IDs make re-export a no-op.
-- **Helper missing/incompatible:** refuse Claude sweeps with a clear message
-  naming the expected helper version; Codex sweeps continue.
+- **Spool corruption:** opening the spool fails. Preserve the database and WAL
+  for recovery. Replaying provider data may omit previously compacted turns.
+- **Missing helper:** the Claude error appears in health while the other
+  providers continue.
 
-Staging
--------
+Distribution
+------------
 
-- **Stage A — capture core (this is the build target):** normalizers +
-  fixture parity, spool, `sweep`, `jsondir` and `opik` exporters, config,
-  session-ID guards. Immediately useful run-by-hand.
-- **Stage B — daemon:** `watch`, lock, fsnotify triggers, polls, startup
-  catch-up, `status`/`stop`, launchd `install`, gap predicate.
-- **Stage C — hooks:** `hooks install/remove`, `PreCompact`-driven sweeps.
-- **Stage D — distribution:** complete in the repository. Tagged releases
-  build native macOS/Linux `amd64` and `arm64` archives with a Bun-compiled
-  helper, SHA-256 checksums, provenance attestations, and a generated Homebrew
-  formula. CI verifies source and package smoke tests; release tags additionally
-  run dependency audits. `doctor`, version metadata, launchd, and systemd user
-  services cover installation diagnostics and lifecycle. The full-fidelity
-  capture default is deliberate for this tool; install docs disclose the
-  capture and storage scope and explain how to narrow it. A public release
-  uses the MIT License; automatic tap updates require the optional tap-update
-  credential.
+Tagged releases build native macOS and Linux archives for `amd64` and
+`arm64` with the compiled Claude helper, checksums, provenance attestations
+and a Homebrew formula. The release workflow requires tap write access.
+See [RELEASING.md](./RELEASING.md) for the release checks.
 
 Consumer integration: downstream evaluation systems read Earwig's Opik output,
 filter new traces through the `inbox` tag, and own their review queues,

@@ -105,7 +105,8 @@ V4 — Live Opik integration (`scripts/verify-live`)
   1; after restoring the URL, one sweep drains the backlog with no
   duplicates.
 - Prune: rows tagged `kept`/`promoted` upstream are never deleted; with Opik
-  unreachable, prune aborts and deletes nothing.
+  unreachable, prune aborts and deletes nothing. Explicit session exports
+  preserve curated turns without advancing automatic delivery checkpoints.
 
 V5 — Daemon lifecycle (`scripts/verify-live`)
 ---------------------------------------------

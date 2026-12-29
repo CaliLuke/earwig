@@ -5,38 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"github.com/CaliLuke/earwig/internal/normalizer"
 )
 
-type ClaudeSession struct {
-	ID           string `json:"id"`
-	Summary      string `json:"summary"`
-	CWD          string `json:"cwd"`
-	LastModified any    `json:"last_modified"`
-}
 type ClaudeReader struct{ Helper string }
-
-func claudeCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	c := exec.CommandContext(ctx, name, args...)
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	c.Cancel = func() error {
-		if c.Process == nil {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-c.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
-	return c
-}
 
 func (r ClaudeReader) command(ctx context.Context, args ...string) ([]byte, error) {
 	if r.Helper == "" {
@@ -44,38 +21,69 @@ func (r ClaudeReader) command(ctx context.Context, args ...string) ([]byte, erro
 	}
 	var c *exec.Cmd
 	if filepath.Ext(r.Helper) == ".mjs" {
-		c = claudeCommand(ctx, "node", append([]string{r.Helper}, args...)...)
+		c = processCommand(ctx, "node", append([]string{r.Helper}, args...)...)
 	} else {
-		c = claudeCommand(ctx, r.Helper, args...)
+		c = processCommand(ctx, r.Helper, args...)
 	}
-	b, err := c.Output()
+	// Drain stdout before Wait so cancellation still kills descendants
+	// holding the pipe open after the helper itself exits.
+	out, err := c.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = c.Start(); err != nil {
+		return nil, err
+	}
+	b, readErr := io.ReadAll(out)
+	waitErr := c.Wait()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return b, err
+	if waitErr != nil && readErr == nil && len(b) <= 1024 {
+		var failure struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(b, &failure) == nil && failure.Error != "" {
+			return nil, fmt.Errorf("claude reader: %s: %w", failure.Error, waitErr)
+		}
+	}
+	return b, errors.Join(readErr, waitErr)
 }
-func (r ClaudeReader) List(ctx context.Context) ([]ClaudeSession, error) {
-	b, e := r.command(ctx, "list")
-	if e != nil {
-		return nil, e
+
+func (r ClaudeReader) List(ctx context.Context) ([]Session, error) {
+	b, err := r.command(ctx, "list")
+	if err != nil {
+		return nil, err
 	}
-	var out []ClaudeSession
-	e = json.Unmarshal(b, &out)
-	return out, e
+	var sessions []Session
+	if err := json.Unmarshal(b, &sessions); err != nil {
+		return nil, fmt.Errorf("decoding Claude session list: %w", err)
+	}
+	if sessions == nil {
+		return nil, errors.New("claude helper contract drift: expected session array")
+	}
+	return sessions, nil
 }
-func (r ClaudeReader) Read(ctx context.Context, id, dir string) (map[string]any, []any, error) {
-	if !ValidClaudeID(id) {
-		return nil, nil, fmt.Errorf("invalid Claude session ID")
+
+func (r ClaudeReader) Read(ctx context.Context, session Session) (normalizer.Transcript, error) {
+	if !ValidClaudeID(session.ID) {
+		return normalizer.Transcript{}, errors.New("invalid Claude session ID")
 	}
-	b, e := r.command(ctx, "read", id, "--dir", dir)
-	if e != nil {
-		return nil, nil, e
+	b, err := r.command(ctx, "read", session.ID, "--dir", session.CWD)
+	if err != nil {
+		return normalizer.Transcript{}, err
 	}
-	var x struct {
+	var raw struct {
 		Info     map[string]any `json:"info"`
 		Messages []any          `json:"messages"`
 	}
-	e = json.Unmarshal(b, &x)
-	return x.Info, x.Messages, e
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return normalizer.Transcript{}, fmt.Errorf("decoding Claude session: %w", err)
+	}
+	if raw.Info == nil || raw.Messages == nil {
+		return normalizer.Transcript{}, errors.New("claude helper contract drift: expected info and messages")
+	}
+	return normalizer.NormalizeClaude(raw.Info, raw.Messages)
 }
+
 func DefaultClaudeTimeout() time.Duration { return 120 * time.Second }

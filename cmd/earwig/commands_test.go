@@ -92,12 +92,13 @@ func TestOpikExportRequiresURLAndSessions(t *testing.T) {
 }
 
 func TestOpikExportSendsOnlySelectedCapturedSessions(t *testing.T) {
-	store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+	store, err := spool.Open(spoolPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	cfg.SpoolPath = store.Path
+	cfg.SpoolPath = spoolPath
 	var stdout, stderr bytes.Buffer
 	app := &application{
 		in:    strings.NewReader(""),
@@ -220,11 +221,12 @@ func assertCLIError(t *testing.T, args []string, want string) {
 }
 
 func TestSessionsAcknowledgeWarnings(t *testing.T) {
-	store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+	store, err := spool.Open(spoolPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{SpoolPath: store.Path}
+	cfg := config.Config{SpoolPath: spoolPath}
 	var stdout, stderr bytes.Buffer
 	app := &application{in: strings.NewReader(""), out: &stdout, err: &stderr, cfg: &cfg, spool: store}
 	defer app.close()
@@ -232,10 +234,7 @@ func TestSessionsAcknowledgeWarnings(t *testing.T) {
 	ids := []string{"019fb35e-cd1f-72c1-b95f-f265043655ec", "029fb35e-cd1f-72c1-b95f-f265043655ec"}
 	for _, id := range ids {
 		transcript := normalizer.Transcript{SchemaVersion: 1, Source: "claude-code-agent-sdk", Session: map[string]any{"id": id, "cwd": "/work/project", "created_at": int64(1), "last_modified": int64(2)}}
-		if _, err = store.UpsertTranscript(transcript, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if err = store.MarkGapWarned(transcript.Source, id); err != nil {
+		if _, err = store.UpsertTranscriptWithGap(transcript, time.Now(), true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -378,11 +377,12 @@ func TestStatusPreservesScriptFriendlyDaemonLine(t *testing.T) {
 }
 
 func TestDirectoryExportWritesEveryCapturedTurnWithoutCheckpoints(t *testing.T) {
-	store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+	store, err := spool.Open(spoolPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{SpoolPath: store.Path}
+	cfg := config.Config{SpoolPath: spoolPath}
 	var stdout, stderr bytes.Buffer
 	app := &application{in: strings.NewReader(""), out: &stdout, err: &stderr, cfg: &cfg, spool: store}
 	defer app.close()
@@ -428,7 +428,8 @@ func TestDirectoryExportWritesEveryCapturedTurnWithoutCheckpoints(t *testing.T) 
 
 func TestDirectoryExportReportsCaptureAndWriteFailures(t *testing.T) {
 	t.Run("capture", func(t *testing.T) {
-		store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+		spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+		store, err := spool.Open(spoolPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +437,7 @@ func TestDirectoryExportReportsCaptureAndWriteFailures(t *testing.T) {
 		if err = store.StoreRow(row); err != nil {
 			t.Fatal(err)
 		}
-		cfg := config.Config{SpoolPath: store.Path, Claude: true, WorkspaceRoots: []string{"/work"}, ClaudeHelper: filepath.Join(t.TempDir(), "missing-helper")}
+		cfg := config.Config{SpoolPath: spoolPath, Claude: true, WorkspaceRoots: []string{"/work"}, ClaudeHelper: filepath.Join(t.TempDir(), "missing-helper")}
 		var stdout, stderr bytes.Buffer
 		app := &application{in: strings.NewReader(""), out: &stdout, err: &stderr, cfg: &cfg, spool: store}
 		defer app.close()
@@ -455,11 +456,12 @@ func TestDirectoryExportReportsCaptureAndWriteFailures(t *testing.T) {
 	})
 
 	t.Run("write", func(t *testing.T) {
-		store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+		spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+		store, err := spool.Open(spoolPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg := config.Config{SpoolPath: store.Path}
+		cfg := config.Config{SpoolPath: spoolPath}
 		var stdout, stderr bytes.Buffer
 		app := &application{in: strings.NewReader(""), out: &stdout, err: &stderr, cfg: &cfg, spool: store}
 		defer app.close()
@@ -476,11 +478,12 @@ func TestDirectoryExportReportsCaptureAndWriteFailures(t *testing.T) {
 }
 
 func TestTurnsListsAndPrintsCapturedContent(t *testing.T) {
-	store, err := spool.Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	spoolPath := filepath.Join(t.TempDir(), "spool.sqlite")
+	store, err := spool.Open(spoolPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{SpoolPath: store.Path, JSONDir: filepath.Join(t.TempDir(), "json")}
+	cfg := config.Config{SpoolPath: spoolPath, JSONDir: filepath.Join(t.TempDir(), "json")}
 	var stdout, stderr bytes.Buffer
 	app := &application{in: strings.NewReader(""), out: &stdout, err: &stderr, cfg: &cfg, spool: store}
 	defer app.close()

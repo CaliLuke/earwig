@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const sessionSelect = `
@@ -159,7 +160,9 @@ func sessionFilterSQL(filter SessionFilter) (string, []any) {
 		gapsOnly = 1
 	}
 	contentSearch := ""
-	if filter.Search != "" {
+	// FTS5 trigrams cannot match one- or two-character literals. For those
+	// searches include indexed rows in the existing substring fallback.
+	if utf8.RuneCountInString(filter.Search) >= 3 {
 		contentSearch = `"` + strings.ReplaceAll(filter.Search, `"`, `""`) + `"`
 	}
 	where := `
@@ -189,10 +192,10 @@ func sessionFilterSQL(filter SessionFilter) (string, []any) {
 				SELECT 1 FROM turns unindexed_turn
 				WHERE unindexed_turn.provider = s.provider
 					AND unindexed_turn.session_id = s.session_id
-					AND NOT EXISTS (
+					AND (? = '' OR NOT EXISTS (
 						SELECT 1 FROM turn_search indexed_turn
 						WHERE indexed_turn.rowid = unindexed_turn.rowid
-					)
+					))
 					AND INSTR(LOWER(unindexed_turn.payload_json), LOWER(?)) > 0
 			))
 		)
@@ -204,7 +207,7 @@ func sessionFilterSQL(filter SessionFilter) (string, []any) {
 		filter.Project, filter.Project, filter.Project, filter.Project,
 		filter.Search, filter.Search, filter.Search, filter.Search,
 		contentSearch, contentSearch,
-		filter.Search, filter.Search,
+		filter.Search, contentSearch, filter.Search,
 	}
 	return where, args
 }

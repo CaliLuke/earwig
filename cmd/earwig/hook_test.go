@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +37,7 @@ func TestHookCapturesAndExportsWithoutListingSessions(t *testing.T) {
 			t.Setenv("EARWIG_CONFIG", configPath)
 			input, _ := json.Marshal(map[string]string{"session_id": id, "cwd": "/tmp/earwig", "hook_event_name": event})
 			var stderr bytes.Buffer
-			runHook([]string{"claude", hooks.ManagedArgument}, bytes.NewReader(input), &stderr)
+			runCLI([]string{"hook", "claude", hooks.ManagedArgument}, bytes.NewReader(input), io.Discard, &stderr)
 			if stderr.Len() != 0 {
 				t.Fatalf("hook failed: %s", &stderr)
 			}
@@ -61,7 +62,7 @@ func TestHookRejectsRelativeWorkspace(t *testing.T) {
 	// Invalid input must be rejected before configuration or provider access.
 	t.Setenv("EARWIG_CONFIG", t.TempDir())
 	var stderr bytes.Buffer
-	runHook([]string{"claude", hooks.ManagedArgument}, strings.NewReader(`{"session_id":"0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","cwd":"relative"}`), &stderr)
+	runCLI([]string{"hook", "claude", hooks.ManagedArgument}, strings.NewReader(`{"session_id":"0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","cwd":"relative"}`), io.Discard, &stderr)
 	if !strings.Contains(stderr.String(), "cwd must be absolute") {
 		t.Fatalf("invalid workspace accepted: %s", &stderr)
 	}

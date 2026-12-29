@@ -356,7 +356,7 @@ func TestPruneRetainsProtectedTracesAndCountsWithoutPayloads(t *testing.T) {
 	if count, countErr := s.PendingCount("jsondir"); countErr != nil || count != 2 {
 		t.Fatalf("pending count = %d, %v", count, countErr)
 	}
-	pruned, err := s.Prune(time.Now(), map[string]bool{"keep": true})
+	pruned, err := s.PruneVerified(time.Now(), map[string]bool{"keep": true}, nil)
 	if err != nil || pruned != 1 {
 		t.Fatalf("pruned = %d, %v", pruned, err)
 	}
@@ -390,5 +390,348 @@ func TestPermanentExportFailureRetriesOnContentOrTargetChange(t *testing.T) {
 	}
 	if pending, pendingErr := s.PendingFor("opik", "target-a", 10); pendingErr != nil || len(pending) != 1 {
 		t.Fatalf("content change did not retry: %#v, %v", pending, pendingErr)
+	}
+}
+
+func TestCaptureAtomicAndGapSticky(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "capture.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	x := sample()
+	id := x.Session["id"].(string)
+	x.Turns = append(x.Turns, normalizer.Turn{ID: "bad", Status: "failed", DurationMS: make(chan int)})
+	if n, captureErr := s.UpsertTranscriptWithGap(x, time.Now(), true); captureErr == nil || n != 0 {
+		t.Fatalf("invalid transcript accepted: %d, %v", n, captureErr)
+	}
+	if total, _, statsErr := s.Stats(); statsErr != nil || total != 0 {
+		t.Fatalf("partial capture persisted: %d, %v", total, statsErr)
+	}
+	if _, found, readErr := s.Session(x.Source, id); readErr != nil || found {
+		t.Fatalf("failed capture advanced checkpoint: %v, %v", found, readErr)
+	}
+	x.Turns = x.Turns[:1]
+	for _, gapped := range []bool{true, false} {
+		if _, err = s.UpsertTranscriptWithGap(x, time.Now(), gapped); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state, _, readErr := s.Session(x.Source, id); readErr != nil || !state.GapWarned {
+		t.Fatalf("lost warning: %+v, %v", state, readErr)
+	}
+}
+
+func TestCodexTimeCorrectionRetainsExistingTrace(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "times.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	x := sample()
+	x.Source = normalizer.SourceCodex
+	x.Turns[0].StartedAt = int64(1730000000)
+	x.Turns[0].CompletedAt = int64(1730000001)
+	id := traceID(x.Source, x.Session["id"].(string), x.Turns[0], 0)
+	if _, err = s.UpsertTranscript(x, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	x.Turns[0].StartedAt = int64(1730000000000)
+	x.Turns[0].CompletedAt = int64(1730000001000)
+	if _, err = s.UpsertTranscript(x, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Pending("test", 2)
+	if err != nil || len(rows) != 1 || rows[0].TraceUUID != id || rows[0].StartedMS != 1730000000000 || rows[0].CompletedMS != 1730000001000 {
+		t.Fatalf("corrected turns: %+v, %v", rows, err)
+	}
+}
+
+func TestNaiveTimeResweepRetainsLegacyTrace(t *testing.T) {
+	for _, source := range []string{normalizer.SourceClaude, normalizer.SourceOMP} {
+		t.Run(source, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "times.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			x := sample()
+			x.Source = source
+			sid := x.Session["id"].(string)
+			turn := &x.Turns[0]
+			turn.StartedAt = "2026-07-16T10:00:00"
+			turn.CompletedAt = "2026-07-16T10:00:01"
+			// The old parser stored zero timestamps and used created_at for the UUID.
+			legacyID := traceID(source, sid, normalizer.Turn{ID: turn.ID}, 1)
+			payload, err := json.Marshal(TurnPayload{x.SchemaVersion, source, x.Capture, sessionHeader(x.Session), *turn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.StoreRow(Row{TraceUUID: legacyID, Provider: source, SessionID: sid, TurnID: turn.ID,
+				Status: turn.Status, Payload: string(payload), Hash: hash(payload)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.UpsertTranscript(x, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := s.RowsForSession(source, sid)
+			if err != nil || len(rows) != 1 || rows[0].TraceUUID != legacyID ||
+				rows[0].StartedMS != 1784196000000 || rows[0].CompletedMS != 1784196001000 {
+				t.Fatalf("reswept rows = %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestExportLockSharedThroughSpoolSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spool.sqlite")
+	alias := filepath.Join(dir, "alias.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = os.Symlink(filepath.Base(path), alias); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if other.Path() != s.Path() {
+		t.Fatalf("spool paths differ: %q and %q", other.Path(), s.Path())
+	}
+	release, err := s.LockExports()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if unlock, lockErr := other.LockExports(); lockErr == nil {
+		unlock()
+		t.Fatal("spool symlink bypassed the export lock")
+	}
+}
+
+func TestPrivateSpoolAndWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture ? #.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, statErr := os.Stat(path + suffix)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("%s mode: %v", info.Name(), info.Mode())
+		}
+	}
+}
+
+func TestPruneRejectsConcurrentOpikExport(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "prune.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	row := Row{TraceUUID: "newly-exported", CapturedMS: 1, Hash: "test"}
+	if err = s.StoreRow(row); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	ids, err := s.OpikReceiptsBefore(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MarkExported("opik", []Row{row}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.PruneVerified(before, nil, ids); err == nil {
+		t.Fatal("pruned an unverified Opik trace")
+	}
+	if _, found, readErr := s.Turn(row.TraceUUID); readErr != nil || !found {
+		t.Fatalf("lost trace: found=%v err=%v", found, readErr)
+	}
+}
+
+func TestOpikQuarantineUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"401", "408", "429", "422"} {
+		row := Row{TraceUUID: code, Hash: "hash"}
+		if err = s.StoreRow(row); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.RecordExportFailure("opik", "target", row, fmt.Errorf("Opik export: HTTP %s: message", code), true, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.SetHealth("exporter_opik_behind", "remote message"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("DELETE FROM health WHERE key='opik_retry_policy'"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if failure, found, readErr := s.ExportFailure("422", "opik"); readErr != nil || !found || failure.Error != "Opik export: HTTP 422" {
+		t.Fatalf("legacy diagnostic: %v %v", failure, readErr)
+	}
+	if msg, readErr := s.HealthString("exporter_opik_behind"); readErr != nil || msg != "" {
+		t.Fatalf("retained remote message: %s %v", msg, readErr)
+	}
+	rows, err := s.PendingFor("opik", "target", 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("released rows=%v err=%v", rows, err)
+	}
+	for _, row := range rows {
+		if row.TraceUUID == "422" {
+			t.Fatal("released a payload failure")
+		}
+	}
+}
+
+func TestLateSweepCannotReplaceNewerCapture(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "s.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old := sample()
+	newer := sample()
+	newer.Turns[0].Status = "failed"
+	newer.Session["last_modified"] = int64(200)
+	now := time.Now()
+	if _, err = s.UpsertTranscript(newer, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.UpsertTranscript(old, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Pending("inspection", 1)
+	if err != nil || len(rows) != 1 || rows[0].Status != "failed" {
+		t.Fatalf("older sweep overwrote the new payload: %v", err)
+	}
+	changed, err := s.SessionNeedsSweep(newer.Source, newer.Session["id"].(string), int64(200))
+	if err != nil || changed {
+		t.Fatalf("stale checkpoint: %v", err)
+	}
+}
+
+func TestLateSweepAfterUnchangedReadOnlyAddsMissingTurns(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	current := sample()
+	for _, when := range []time.Time{now.Add(-2 * time.Minute), now} {
+		if _, err = s.UpsertTranscript(current, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late := sample()
+	late.Turns[0].Status = "failed"
+	missing := late.Turns[0]
+	missing.ID = "compacted-away"
+	late.Turns = append(late.Turns, missing)
+	if n, writeErr := s.UpsertTranscript(late, now.Add(-time.Minute)); writeErr != nil || n != 1 {
+		t.Fatalf("late sweep changed %d turns, want only the missing turn: %v", n, writeErr)
+	}
+	rows, err := s.RowsForSession(current.Source, current.Session["id"].(string))
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("missing historical turn: %v, %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.TurnID == current.Turns[0].ID && row.Status != "completed" {
+			t.Fatalf("stale read replaced latest turn: %v", row)
+		}
+	}
+}
+
+func TestCodexSweepRechecksCompletionInSameSecond(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "spool.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	x := sample()
+	x.Source = normalizer.SourceCodex
+	const modified = int64(1785428633)
+	x.Session["updated_at"] = modified * 1000
+	for _, delta := range []int64{999, 1000} {
+		when := time.UnixMilli(modified*1000 + delta)
+		if _, err := s.UpsertTranscript(x, when); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := s.SessionNeedsSweep(x.Source, x.Session["id"].(string), modified)
+		if err != nil || changed != (delta < 1000) {
+			t.Fatalf("read %d ms after timestamp: recheck=%v, err=%v", delta, changed, err)
+		}
+	}
+}
+
+func TestOpenReadOnlyLeavesSpoolUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "read ? #.sqlite")
+	if s, err := OpenReadOnly(path); err == nil {
+		_ = s.Close()
+		t.Fatal("opened a missing database")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("inspection created database: %v", err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.SetHealth("payload_format", "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if v, err := reader.GetHealth("payload_format"); err != nil || v != `"legacy"` {
+		t.Fatalf("read-only open ran migrations: %q, %v", v, err)
+	}
+	if err := reader.SetHealth("test", true); err == nil {
+		t.Fatal("read-only connection accepted writes")
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("inspection changed file mode: %v, %v", info, err)
+	}
+}
+
+func TestOpenRejectsDirectoryWithoutChangingPermissions(t *testing.T) {
+	dir := t.TempDir()
+	before, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Open(dir); err == nil {
+		t.Fatal("opened directory as spool")
+	}
+	after, err := os.Stat(dir)
+	if err != nil || before.Mode() != after.Mode() {
+		t.Fatalf("spool initialization changed directory permissions: %v", err)
 	}
 }

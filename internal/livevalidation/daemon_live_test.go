@@ -43,34 +43,31 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 	}
 	helper := writeStubHelper(t, directory, workspace, lifecycleSessions)
 	spoolPath := filepath.Join(directory, "spool.sqlite")
-	configPath := writeConfig(t, directory, fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nspool_path = %q\njsondir = %q\nopik_url = \"\"\nclaude_helper = %q\nactive_poll_seconds = 1\nidle_poll_seconds = 2\n", workspace, spoolPath, jsonDir, helper))
-	processEnv := append(os.Environ(), "EARWIG_CONFIG="+configPath, "HOME="+home, "CODEX_HOME="+filepath.Join(home, ".codex"))
-	startWatch := func() (*exec.Cmd, *bytes.Buffer) {
+	configPath := writeConfig(t, directory, fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nomp = false\nspool_path = %q\njsondir = %q\nopik_url = \"\"\nclaude_helper = %q\nactive_poll_seconds = 1\nidle_poll_seconds = 2\n", workspace, spoolPath, jsonDir, helper))
+	processEnv := append(os.Environ(), "EARWIG_CONFIG="+configPath, "HOME="+home,
+		"CLAUDE_CONFIG_DIR="+filepath.Join(home, ".claude"), "CODEX_HOME="+filepath.Join(home, ".codex"))
+	startWatch := func() *exec.Cmd {
+		t.Helper()
 		command := exec.Command(liveBinary(t), "watch")
 		command.Env = processEnv
-		var output bytes.Buffer
-		command.Stdout = &output
-		command.Stderr = &output
+		command.Stderr = os.Stderr
 		if err := command.Start(); err != nil {
 			t.Fatal(err)
 		}
-		return command, &output
+		t.Cleanup(func() {
+			if command.ProcessState == nil {
+				_ = command.Process.Kill()
+				_ = command.Wait()
+			}
+		})
+		return command
 	}
-	stopProcess := func(command *exec.Cmd) {
-		if command == nil || command.ProcessState != nil {
-			return
-		}
-		_ = command.Process.Kill()
-		_ = command.Wait()
-	}
-
 	slow := filepath.Join(directory, "helper-slow")
 	marker := filepath.Join(directory, "helper-active")
 	if err := os.WriteFile(slow, []byte("slow"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	first, _ := startWatch()
-	t.Cleanup(func() { stopProcess(first) })
+	first := startWatch()
 	waitFor(t, 10*time.Second, "first daemon entering startup sweep", func() bool {
 		_, err := os.Stat(marker)
 		return err == nil
@@ -86,8 +83,7 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restarted, restartedOutput := startWatch()
-	t.Cleanup(func() { stopProcess(restarted) })
+	restarted := startWatch()
 	waitFor(t, 10*time.Second, "daemon restart acquiring lock", func() bool {
 		pid, running, err := daemon.LockStatus(spoolPath + ".lock")
 		return err == nil && running && pid == restarted.Process.Pid
@@ -99,6 +95,37 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 		return turns == len(lifecycleSessions) && exports == len(lifecycleSessions)
 	})
 
+	assertContentionAndHooks(t, processEnv, restarted.Process.Pid, slow, marker)
+	if n := countTurns(t, s); n != len(lifecycleSessions) {
+		t.Fatalf("concurrent hooks changed count to %d", n)
+	}
+	assertIdleRSS(t, restarted.Process.Pid)
+	stop := exec.Command(liveBinary(t), "stop")
+	stop.Env = processEnv
+	if output, err := stop.CombinedOutput(); err != nil {
+		t.Fatalf("earwig stop: %v: %s", err, output)
+	}
+	done := make(chan error, 1)
+	go func() { done <- restarted.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+	status := exec.Command(liveBinary(t), "status")
+	status.Env = processEnv
+	statusOutput, statusErr := status.CombinedOutput()
+	if statusErr != nil || !strings.Contains(string(statusOutput), "daemon: stopped") {
+		t.Fatalf("stopped status: %v: %s", statusErr, statusOutput)
+	}
+	t.Logf("SIGKILL restart converged, second watch named PID, five concurrent hooks succeeded, and stop terminated PID %d", restarted.Process.Pid)
+}
+
+func assertContentionAndHooks(t *testing.T, processEnv []string, pid int, slow, marker string) {
+	t.Helper()
 	second := exec.Command(liveBinary(t), "watch")
 	second.Env = processEnv
 	secondOutput, secondErr := second.CombinedOutput()
@@ -106,7 +133,7 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 		t.Fatal("second watch instance unexpectedly started")
 	}
 	exitError, ok := secondErr.(*exec.ExitError)
-	if !ok || exitError.ExitCode() != 2 || !strings.Contains(string(secondOutput), strconv.Itoa(restarted.Process.Pid)) {
+	if !ok || exitError.ExitCode() != 2 || !strings.Contains(string(secondOutput), strconv.Itoa(pid)) {
 		t.Fatalf("second watch contention: %v: %s", secondErr, secondOutput)
 	}
 
@@ -120,42 +147,52 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 		_, err := os.Stat(marker)
 		return err == nil
 	})
-	type hookResult struct {
-		output string
-		err    error
-	}
-	results := make(chan hookResult, len(lifecycleSessions))
-	var group sync.WaitGroup
-	for _, sessionID := range lifecycleSessions {
-		sessionID := sessionID
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			command := exec.Command(liveBinary(t), "hook", "claude", "--managed-by-earwig")
-			command.Env = processEnv
-			command.Stdin = strings.NewReader(fmt.Sprintf(`{"session_id":%q}`, sessionID))
-			output, err := command.CombinedOutput()
-			results <- hookResult{output: string(output), err: err}
-		}()
-	}
-	group.Wait()
-	close(results)
+	runConcurrentHooks(t, processEnv)
 	if err := os.Remove(slow); err != nil {
 		t.Fatal(err)
 	}
-	for result := range results {
-		if result.err != nil || strings.Contains(strings.ToLower(result.output), "database is locked") {
-			t.Fatalf("concurrent hook failed: %v: %s", result.err, result.output)
-		}
-	}
-	waitFor(t, 10*time.Second, "all hook captures", func() bool { return countTurns(t, s) == len(lifecycleSessions) })
+}
 
-	waitFor(t, 10*time.Second, "startup sweep completion", func() bool {
-		value, err := s.GetHealth("last_sweep_completed")
-		return err == nil && value != "null"
-	})
+func runConcurrentHooks(t *testing.T, processEnv []string) {
+	t.Helper()
+	var group sync.WaitGroup
+	binary := liveBinary(t)
+	for _, sessionID := range lifecycleSessions {
+		group.Go(func() {
+			command := exec.CommandContext(t.Context(), binary, "hook", "claude", "--managed-by-earwig")
+			command.Env = processEnv
+			command.Stdin = strings.NewReader(fmt.Sprintf(`{"session_id":%q}`, sessionID))
+			// The CLI intentionally returns zero on hook failures. Any diagnostic
+			// from these valid invocations signals a failed capture.
+			if output, err := command.CombinedOutput(); err != nil || len(output) != 0 {
+				t.Errorf("hook %s: %v: %s", sessionID, err, output)
+			}
+		})
+	}
+	group.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+func TestV5ConcurrentHooksInitializeSpool(t *testing.T) {
+	dir := t.TempDir()
+	helper := writeStubHelper(t, dir, dir, lifecycleSessions)
+	path := filepath.Join(dir, "db")
+	cfg := writeConfig(t, dir, fmt.Sprintf("workspace_roots=[%q]\ncodex=false\nomp=false\nspool_path=%q\njsondir=%q\nclaude_helper=%q\n", dir, path, filepath.Join(dir, "json"), helper))
+	env := append(os.Environ(), "EARWIG_CONFIG="+cfg)
+	runConcurrentHooks(t, env)
+	store := openSpool(t, path)
+	if n := countTurns(t, store); n != len(lifecycleSessions) {
+		t.Fatalf("captured %d turns from %d simultaneous hooks", n, len(lifecycleSessions))
+	}
+	runConcurrentHooks(t, env)
+}
+
+func assertIdleRSS(t *testing.T, pid int) {
+	t.Helper()
 	time.Sleep(30 * time.Second)
-	rssCommand := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(restarted.Process.Pid))
+	rssCommand := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid))
 	rssOutput, err := rssCommand.Output()
 	if err != nil {
 		t.Fatal(err)
@@ -169,26 +206,6 @@ func TestV5DaemonLifecycleConcurrencyAndRSS(t *testing.T) {
 	}
 	t.Logf("IDLE_RSS_KB=%d (%.1f MB)", rssKB, float64(rssKB)/1024)
 
-	stop := exec.Command(liveBinary(t), "stop")
-	stop.Env = processEnv
-	if output, err := stop.CombinedOutput(); err != nil {
-		t.Fatalf("earwig stop: %v: %s", err, output)
-	}
-	done := make(chan error, 1)
-	go func() { done <- restarted.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("daemon did not stop")
-	}
-	status := exec.Command(liveBinary(t), "status")
-	status.Env = processEnv
-	statusOutput, statusErr := status.CombinedOutput()
-	if statusErr != nil || !strings.Contains(string(statusOutput), "daemon: stopped") {
-		t.Fatalf("stopped status: %v: %s", statusErr, statusOutput)
-	}
-	t.Logf("SIGKILL restart converged, second watch named PID, five concurrent hooks succeeded, and stop terminated PID %d", restarted.Process.Pid)
-	_ = restartedOutput
 }
 
 func TestV5HangResistance(t *testing.T) {
@@ -212,7 +229,7 @@ func TestV5HangResistance(t *testing.T) {
 	}
 	s := openSpool(t, filepath.Join(directory, "spool.sqlite"))
 	sweeper := &daemon.Sweeper{Config: config.Config{WorkspaceRoots: []string{workspace}, Claude: true, ClaudeHelper: helper, ActivePollSeconds: 1}, Spool: s}
-	watcher := &daemon.Watcher{Sweeper: sweeper, Spool: s, SweepTimeout: 100 * time.Millisecond}
+	watcher := &daemon.Watcher{Sweeper: sweeper, SweepTimeout: 100 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- daemon.Watch(ctx, watcher, []string{workspace}) }()
@@ -270,7 +287,7 @@ func TestV5LaunchdReducedEnvironment(t *testing.T) {
 	}
 	spoolPath := filepath.Join(directory, "spool.sqlite")
 	configPath := filepath.Join(home, ".config", "earwig", "config.toml")
-	configBody := fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nspool_path = %q\njsondir = \"\"\nopik_url = \"\"\n", workspace, spoolPath)
+	configBody := fmt.Sprintf("workspace_roots = [%q]\nclaude = true\ncodex = false\nomp = false\nspool_path = %q\njsondir = \"\"\nopik_url = \"\"\n", workspace, spoolPath)
 	if err = os.WriteFile(configPath, []byte(configBody), 0600); err != nil {
 		t.Fatal(err)
 	}

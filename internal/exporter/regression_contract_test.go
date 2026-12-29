@@ -8,35 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CaliLuke/earwig/internal/normalizer"
 	"github.com/CaliLuke/earwig/internal/spool"
 )
-
-// These black-box regressions deliberately use only the public exporter/spool
-// surface so they can also be run against the pre-fix implementation.
-func TestContractPatchDoesNotOwnCurationFields(t *testing.T) {
-	var patch map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.Method == http.MethodPost {
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		body, _ := io.ReadAll(request.Body)
-		_ = json.Unmarshal(body, &patch)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	row := contractRow("patch-contract", 1000)
-	if err := (Opik{URL: server.URL, ProjectName: "project"}).Export([]spool.Row{row}); err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"name", "tags"} {
-		if _, exists := patch[field]; exists {
-			t.Fatalf("PATCH owns reviewer field %q: %#v", field, patch)
-		}
-	}
-}
 
 func TestContractPermanentPoisonDoesNotBlockLaterRows(t *testing.T) {
 	poison := contractRow("poison-contract", 1000)
@@ -70,7 +46,7 @@ func TestContractPermanentPoisonDoesNotBlockLaterRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err = Drain(s, Opik{URL: server.URL, ProjectName: "target"}); err == nil || !strings.Contains(err.Error(), "quarantined") {
+	if err = DrainContext(t.Context(), s, Opik{URL: server.URL, ProjectName: "target"}); err == nil || !strings.Contains(err.Error(), "quarantined") {
 		t.Fatalf("permanent failure was not surfaced: %v", err)
 	}
 	_, goodExported, exportErr := s.ExportedAt(good.TraceUUID, "opik")
@@ -91,4 +67,95 @@ func contractRow(label string, startedMS int64) spool.Row {
 		},
 	})
 	return spool.Row{TraceUUID: traceID, Provider: "claude-code-agent-sdk", SessionID: "contract-session", TurnID: label, Status: "completed", StartedMS: startedMS, CompletedMS: startedMS + 1, Payload: string(payload), Hash: "hash-" + label, CapturedMS: startedMS}
+}
+
+func TestOpikInterruptedPublicationSurvivesPrune(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	store, err := spool.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := contractRow("uncertain", 1)
+	if err = store.StoreRow(row); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected %s", r.Method)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	dest := Opik{URL: server.URL}
+	if err = DrainContext(t.Context(), store, dest); err == nil {
+		t.Fatal("expected interrupted delivery")
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = spool.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	before := time.Now()
+	receipts, err := store.OpikReceiptsBefore(before)
+	if err != nil || len(receipts) != 1 || !receipts[0].Pending {
+		t.Fatalf("receipts=%v err=%v", receipts, err)
+	}
+	keep, err := dest.CheckRetention(receipts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.PruneVerified(before, keep, receipts)
+	if err != nil || n != 0 {
+		t.Fatalf("pruned=%d err=%v", n, err)
+	}
+}
+
+func TestInvalidOpikCredentialsNeverEnterSpool(t *testing.T) {
+	dest := Opik{URL: "https://user:secret@opik.test"}
+	if dest.TargetKey() != "" {
+		t.Fatal("invalid target has a persistable key")
+	}
+	store, err := spool.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	row := contractRow("invalid", 1)
+	if err = store.StoreRow(row); err != nil {
+		t.Fatal(err)
+	}
+	if err = DrainContext(t.Context(), store, dest); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if receipts, err := store.OpikReceiptsBefore(time.Now()); err != nil || len(receipts) != 0 {
+		t.Fatalf("recorded invalid destination: %v %v", receipts, err)
+	}
+}
+
+func TestRejectedFirstCreateLeavesNoRetentionReceipt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer server.Close()
+	store, err := spool.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	bad := contractRow("invalid", 1)
+	bad.Payload = "{"
+	for _, row := range []spool.Row{bad, contractRow("too-large", 2)} {
+		if err = store.StoreRow(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = DrainContext(t.Context(), store, Opik{URL: server.URL}); err == nil {
+		t.Fatal("expected quarantine")
+	}
+	if receipts, readErr := store.OpikReceiptsBefore(time.Now()); readErr != nil || len(receipts) != 0 {
+		t.Fatalf("receipts=%v err=%v", receipts, readErr)
+	}
 }

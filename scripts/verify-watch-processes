@@ -51,6 +51,7 @@ cat >"$stress_dir/config.toml" <<EOF
 workspace_roots = ["$stress_dir/workspace"]
 claude = false
 codex = true
+omp = false
 spool_path = "$stress_dir/spool.sqlite"
 jsondir = ""
 opik_url = ""

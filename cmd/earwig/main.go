@@ -31,19 +31,20 @@ type application struct {
 }
 
 func main() {
-	// Claude invokes this internal entrypoint from managed hooks. It stays
-	// outside the public command tree and must always return zero so a capture
-	// failure can never block or alter an agent session.
-	if len(os.Args) > 1 && os.Args[1] == "hook" {
-		runHook(os.Args[2:], os.Stdin, os.Stderr)
-		return
-	}
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func runCLI(args []string, in io.Reader, out, errOut io.Writer) int {
 	app := &application{in: in, out: out, err: errOut}
 	defer app.close()
+
+	// A managed hook must never block Claude on capture failure.
+	if len(args) > 0 && args[0] == "hook" {
+		if err := app.runHook(args[1:]); err != nil {
+			_, _ = fmt.Fprintln(errOut, "earwig:", err)
+		}
+		return 0
+	}
 
 	root := newRootCommand(app)
 	root.SetArgs(args)
@@ -103,39 +104,26 @@ func (a *application) close() {
 	}
 }
 
-func runHook(args []string, in io.Reader, errOut io.Writer) {
+func (a *application) runHook(args []string) error {
 	if len(args) != 2 || args[0] != "claude" || args[1] != hooks.ManagedArgument {
-		_, _ = fmt.Fprintln(errOut, "earwig: invalid managed hook invocation")
-		return
+		return fmt.Errorf("invalid managed hook invocation")
 	}
-	input, err := hooks.ReadInput(in)
-	if err != nil || !provider.ValidClaudeID(input.SessionID) {
-		if err == nil {
-			err = fmt.Errorf("invalid Claude session ID")
-		}
-		_, _ = fmt.Fprintln(errOut, "earwig:", err)
-		return
-	}
-	cfg, err := config.Load()
+	input, err := hooks.ReadInput(a.in)
 	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "earwig:", err)
-		return
+		return err
 	}
-	store, err := spool.Open(cfg.SpoolPath)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, "earwig:", err)
-		return
+	if !provider.ValidClaudeID(input.SessionID) {
+		return fmt.Errorf("invalid Claude session ID")
 	}
-	defer func() { _ = store.Close() }()
+	return a.sweep(context.Background(), daemon.SweepOptions{Session: input.SessionID, Provider: "claude", CWD: input.CWD})
+}
 
-	sw := &daemon.Sweeper{
-		Config: cfg,
-		Spool:  store,
-		Log:    log.New(errOut, "earwig: ", log.LstdFlags),
+func (a *application) sweep(ctx context.Context, opts daemon.SweepOptions) error {
+	sw, err := a.sweeper()
+	if err != nil {
+		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err = sw.Sweep(ctx, daemon.SweepOptions{Session: input.SessionID, Provider: "claude", CWD: input.CWD}); err != nil {
-		_, _ = fmt.Fprintln(errOut, "earwig:", err)
-	}
+	return sw.Sweep(ctx, opts)
 }

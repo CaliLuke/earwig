@@ -22,23 +22,6 @@ require_tool() {
   fi
 }
 
-restore_module_files() {
-  if [ "$tidy_restored" -eq 1 ]; then
-    return
-  fi
-  tidy_restored=1
-  cp "$tidy_tmp/go.mod" go.mod
-  if [ "$had_go_sum" -eq 1 ]; then
-    cp "$tidy_tmp/go.sum" go.sum
-  else
-    rm -f go.sum
-  fi
-  case "$tidy_tmp" in
-    "${TMPDIR:-/tmp}"/earwig-mod-tidy.*) rm -rf -- "$tidy_tmp" ;;
-    *) printf 'refusing to clean unexpected temp path %s\n' "$tidy_tmp" >&2 ;;
-  esac
-}
-
 section 'Quality gates'
 for tool in go goimports golangci-lint deadcode dupl gocyclo actionlint; do
   require_tool "$tool"
@@ -49,15 +32,13 @@ printf 'PASS go build ./...\n'
 actionlint
 printf 'PASS actionlint\n'
 
-package_dirs=$(go list -f '{{.Dir}}' ./... | tr '\n' ' ')
+# All Go sources (including build-tagged tests) live under these roots.
+set -- cmd internal
 if [ "$fix" = '--fix' ]; then
-  # Package directories come from the Go toolchain and are intentionally split.
-  # shellcheck disable=SC2086
-  goimports -local github.com/CaliLuke/earwig -w $package_dirs
+  goimports -local github.com/CaliLuke/earwig -w "$@"
   printf 'PASS goimports -w\n'
 else
-  # shellcheck disable=SC2086
-  goimports_output=$(goimports -local github.com/CaliLuke/earwig -l $package_dirs)
+  goimports_output=$(goimports -local github.com/CaliLuke/earwig -l "$@")
   if [ -n "$goimports_output" ]; then
     printf '%s\n' "$goimports_output"
     exit 1
@@ -65,34 +46,7 @@ else
   printf 'PASS goimports -l (no output)\n'
 fi
 
-tidy_tmp=$(mktemp -d "${TMPDIR:-/tmp}/earwig-mod-tidy.XXXXXX")
-cp go.mod "$tidy_tmp/go.mod"
-had_go_sum=0
-tidy_restored=0
-if [ -f go.sum ]; then
-  had_go_sum=1
-  cp go.sum "$tidy_tmp/go.sum"
-fi
-trap restore_module_files EXIT HUP INT TERM
-go mod tidy
-tidy_failed=0
-if ! diff -u "$tidy_tmp/go.mod" go.mod; then
-  tidy_failed=1
-fi
-if [ "$had_go_sum" -eq 1 ]; then
-  if ! diff -u "$tidy_tmp/go.sum" go.sum; then
-    tidy_failed=1
-  fi
-elif [ -f go.sum ]; then
-  printf 'go mod tidy created go.sum\n'
-  tidy_failed=1
-fi
-restore_module_files
-trap - EXIT HUP INT TERM
-if [ "$tidy_failed" -ne 0 ]; then
-  printf 'go.mod/go.sum are out of sync; run: go mod tidy\n' >&2
-  exit 1
-fi
+go mod tidy -diff
 printf 'PASS go mod tidy drift check\n'
 
 if [ "$fix" = '--fix' ]; then
@@ -112,8 +66,7 @@ fi
 printf 'PASS deadcode (no output)\n'
 
 # dupl exits successfully when it finds clones, so findings must be checked.
-# shellcheck disable=SC2086
-dupl_output=$(dupl -plumbing -threshold 50 $package_dirs)
+dupl_output=$(dupl -plumbing -threshold 50 "$@")
 if [ -n "$dupl_output" ]; then
   printf '%s\n' "$dupl_output"
   exit 1
@@ -122,10 +75,9 @@ printf 'PASS dupl -threshold 50 (no clones)\n'
 
 section 'Complexity report (non-blocking)'
 # gocyclo uses a non-zero status when it reports functions above the threshold.
-# shellcheck disable=SC2086
-gocyclo -over 15 -avg $package_dirs || true
+gocyclo -over 15 -avg "$@" || true
 
-section 'V1 static gates'
+section 'Static checks and hermetic suites (V1, V2, V3, V6)'
 gofmt_output=$(gofmt -l .)
 if [ -n "$gofmt_output" ]; then
   printf '%s\n' "$gofmt_output"
@@ -134,33 +86,21 @@ fi
 printf 'PASS gofmt -l . (no output)\n'
 go vet ./...
 printf 'PASS go vet ./...\n'
+test -s testdata/generated/normalized.json
+test -s testdata/generated/trace-id-vectors.json
 go test ./...
 go test -race ./...
 npm test --prefix helpers/claude-reader
 node scripts/check-helper-pin.mjs
 
-section 'V2 versioned capture-contract fixtures'
-test -s testdata/generated/normalized.json
-test -s testdata/generated/trace-id-vectors.json
-go test -v ./internal/normalizer -run 'TestFixtureParity|TestDeterministicTraceIDReferenceVectors'
-go test -v ./internal/spool -run 'TestCodexTraceIdentityReferenceVectors'
-printf 'PASS versioned Earwig canonical fixtures and trace-ID vectors\n'
-
-section 'V3 hermetic end-to-end'
-go test -v ./internal/daemon -run 'TestHermeticClaudeSDKEndToEnd|TestClaudeSweepReadsOnlyNewOrChangedSessions|TestGapDetectionExemptsFirstSeenSession|TestOMPSweepCapturesChangedCompletedTurns'
-go test -v ./internal/provider -run 'TestListAndReadOMPFiles|TestListOMPMissingRootIsEmpty'
-go test -v ./internal/normalizer -run 'TestNormalizeOMPBuildsActiveBranchTurns'
-go test -v ./internal/spool -run 'TestOpenMigratesLegacyWholeTranscriptPayload|TestOpenMigratesCodexTraceIDsAndQueuesNativeExport'
-printf 'PASS hermetic provider, planner, gap, and migration checks\n'
-
-section 'V6 user-state safety invariants'
-go test -v ./internal/hooks -run 'TestInstallRemoveRoundTripIsByteIdentical|TestInstallMergesAndRemoveIsSurgical|TestInvalidSettingsAreRefusedWithoutWrites|TestPublicSettingsPathCanBeConfinedToFixtureHome'
-go test -v ./internal/exporter -run 'TestOpikURLGuard'
-unsafe_access=$(rg -n 'os\.(Open|ReadFile)\([^\n]*(\.claude|projects|sessions)|bufio\.[A-Za-z]+\([^\n]*(\.claude|projects|sessions)' cmd internal --glob '*.go' --glob '!internal/daemon/watch.go' || true)
-if [ -n "$unsafe_access" ]; then
-  printf 'unsupported direct provider storage access:\n%s\n' "$unsafe_access"
+section 'Supported provider surfaces'
+# grep status 1 means no matches. Tool or filesystem failures must fail CI.
+if grep -Enr --include='*.go' 'os\.(Open|ReadFile)\(.*(\.claude|projects|sessions)|bufio\.[A-Za-z]+\(.*(\.claude|projects|sessions)' cmd internal; then
+  printf 'unsupported direct provider storage access\n' >&2
   exit 1
+else
+  result=$?
+  [ "$result" -eq 1 ] || exit "$result"
 fi
 printf 'PASS supported-surface filesystem tripwire\n'
-
 printf '\nVERIFY PASS\n'

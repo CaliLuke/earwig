@@ -34,12 +34,20 @@ JSON and SQLite outputs are under `~/.local/share/earwig`. Narrow
 `workspace_roots`, disable an exporter, or change the output paths in
 `~/.config/earwig/config.toml` before starting the service if desired.
 
+An explicit `EARWIG_CONFIG` must point to an existing file. Earwig rejects
+unknown keys so a typo cannot silently widen the capture scope. Relative
+paths in the file resolve from its directory.
+
 Earwig reads OMP sessions from `~/.omp/agent/sessions` by default. Set
 `omp_sessions_path` when OMP stores the active profile in a different path.
+To refresh a previously captured session with missing prompt text, run
+`earwig sweep --provider omp --session <full-id>`. A targeted sweep bypasses
+the modification-time check and can restore previously pruned turns that
+are still present in the source.
 
 ## Build and run
 
-Building from source requires Go 1.26.10 or newer and Node.js 18 or newer.
+Building from source requires Go 1.26.12 or newer and Node.js 18 or newer.
 
 ```sh
 npm ci --prefix helpers/claude-reader
@@ -50,7 +58,10 @@ go build -o earwig ./cmd/earwig
 
 Run the hermetic quality gates with `./scripts/verify`. Before a release, run
 the network-dependent dependency checks with `./scripts/verify-security` and
-the local integration suite with `./scripts/verify-live`.
+the local integration suite with `./scripts/verify-live`. The suite starts
+a disposable Opik 2.2.52 stack through Docker unless `EARWIG_OPIK_URL`
+selects an existing test server. Run `./scripts/verify-distribution` to
+check the native bundle.
 
 Run `./earwig watch` for a foreground daemon. On macOS and Linux,
 `./earwig install` can install it as a user service after showing the generated
@@ -121,6 +132,7 @@ a configuration file.
 ## Commands
 
 - `earwig sweep [--session <id>] [--provider codex|claude|omp]` captures once.
+  A capture failure exits 1. Export outages leave turns queued for retry.
 - `earwig watch` runs the foreground daemon.
 - `earwig sessions` lists recent sessions by project and title. `--search`
   matches metadata and indexed captured content. Filter with `--project`,
@@ -135,11 +147,15 @@ a configuration file.
 - `earwig status` reports daemon, capture, and exporter health in a readable
   summary. Add `--json` for machine-readable output.
 - `earwig stop` stops the running daemon.
-- `earwig hooks install|remove` manages Claude pre-compaction hooks.
+- `earwig hooks install|remove` manages Claude PreCompact, Stop and SessionEnd hooks.
+  If you use `EARWIG_CONFIG`, reinstall existing hooks with the variable set
+  so Claude keeps using the same absolute config path across workspaces.
 - `earwig prune --older-than <duration>` removes old, unprotected turns.
+  Prune checks the configured Opik server for `kept` and `promoted` tags.
+  It keeps turns exported to other servers and aborts on failed lookups.
 - `earwig export --dir <path>` captures once, then writes every captured turn
   to the directory. It reports the turn count and returns an error if capture or
-  writing fails.
+  writing fails. Add `--stored-only` to skip capture and copy the existing spool.
 - `earwig export opik --url <url> --session <id>...` exports only selected
   captured sessions directly to Opik.
 - `earwig install|uninstall` manages the macOS launchd or Linux systemd user

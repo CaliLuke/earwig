@@ -5,6 +5,7 @@ package livevalidation
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -53,6 +54,12 @@ func opikAvailable() error {
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	var projects struct {
+		Content []json.RawMessage `json:"content"`
+	}
+	if err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&projects); err != nil || projects.Content == nil {
+		return fmt.Errorf("endpoint did not return an Opik project listing")
 	}
 	return nil
 }
@@ -218,21 +225,10 @@ func runBinary(t *testing.T, configPath string, args ...string) (string, int) {
 		return string(output), 0
 	}
 	var exitError *exec.ExitError
-	if !strings.Contains(fmt.Sprintf("%T", err), "ExitError") {
-		t.Fatalf("run earwig %v: %v: %s", args, err, output)
-	}
-	if !asExitError(err, &exitError) {
+	if !errors.As(err, &exitError) {
 		t.Fatalf("run earwig %v: %v: %s", args, err, output)
 	}
 	return string(output), exitError.ExitCode()
-}
-
-func asExitError(err error, target **exec.ExitError) bool {
-	value, ok := err.(*exec.ExitError)
-	if ok {
-		*target = value
-	}
-	return ok
 }
 
 func closedLoopbackURL(t *testing.T) string {

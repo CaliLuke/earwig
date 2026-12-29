@@ -15,22 +15,29 @@ fi
 version_number=${version#v}
 checksum() {
 	name=$1
-	value=$(awk -v name="$name" '$2 == name { print $1 }' "$checksums")
-	if [ -z "$value" ]; then
-		printf 'missing checksum for %s\n' "$name" >&2
+	if ! awk -v name="$name" '
+		$2 == name {
+			count++
+			if (NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/) exit 1
+			print $1
+		}
+		END { if (count != 1) exit 1 }
+	' "$checksums"; then
+		printf 'expected one valid checksum for %s\n' "$name" >&2
 		exit 1
 	fi
-	if ! printf '%s\n' "$value" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-		printf 'invalid checksum for %s\n' "$name" >&2
-		exit 1
-	fi
-	printf '%s' "$value"
 }
 
 darwin_amd64="earwig_${version_number}_darwin_amd64.tar.gz"
 darwin_arm64="earwig_${version_number}_darwin_arm64.tar.gz"
 linux_amd64="earwig_${version_number}_linux_amd64.tar.gz"
 linux_arm64="earwig_${version_number}_linux_arm64.tar.gz"
+
+# Substitutions inside a heredoc do not propagate failures to cat.
+darwin_amd64_sha=$(checksum "$darwin_amd64")
+darwin_arm64_sha=$(checksum "$darwin_arm64")
+linux_amd64_sha=$(checksum "$linux_amd64")
+linux_arm64_sha=$(checksum "$linux_arm64")
 
 cat <<EOF
 # typed: strict
@@ -45,22 +52,22 @@ class Earwig < Formula
   on_macos do
     if Hardware::CPU.intel?
       url "https://github.com/CaliLuke/earwig/releases/download/$version/$darwin_amd64"
-      sha256 "$(checksum "$darwin_amd64")"
+      sha256 "$darwin_amd64_sha"
     end
     if Hardware::CPU.arm?
       url "https://github.com/CaliLuke/earwig/releases/download/$version/$darwin_arm64"
-      sha256 "$(checksum "$darwin_arm64")"
+      sha256 "$darwin_arm64_sha"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
       url "https://github.com/CaliLuke/earwig/releases/download/$version/$linux_amd64"
-      sha256 "$(checksum "$linux_amd64")"
+      sha256 "$linux_amd64_sha"
     end
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
       url "https://github.com/CaliLuke/earwig/releases/download/$version/$linux_arm64"
-      sha256 "$(checksum "$linux_arm64")"
+      sha256 "$linux_arm64_sha"
     end
   end
 
