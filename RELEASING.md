@@ -1,9 +1,10 @@
 # Releasing Earwig
 
 Earwig releases are native bundles containing the Go daemon and a compiled
-Claude reader. GitHub Actions builds on native macOS and Linux runners for
-`amd64` and `arm64`, publishes checksums and build-provenance attestations, and
-generates the Homebrew formula.
+Claude reader. Linux builds use the target architecture. The Intel Mac runner
+builds both Mac archives with Go and Bun. Packaging checks both Mach-O
+architectures and ad hoc signatures. GitHub Actions publishes checksums,
+provenance attestations and the Homebrew formula.
 
 ## One-time repository setup
 
@@ -23,13 +24,22 @@ the GitHub release and Homebrew tap cannot silently drift apart.
 3. Create and push a semantic-version tag, for example:
 
    ```sh
-   git tag -s v0.1.0 -m "Earwig v0.1.0"
-   git push origin v0.1.0
+   version=v0.1.17
+   git tag -s "$version" -m "Earwig $version"
+   git push origin "$version"
    ```
 
 4. Wait for the Release workflow to finish. Verify four archives, individual
    checksum files, `checksums.txt`, `earwig.rb`, and attestations are attached.
-5. Install from the tap on a clean machine and run `earwig doctor`:
+5. On an Apple Silicon Mac, test the downloaded release archive and its
+   adjacent checksum file. Use the directory containing both files and confirm
+   the result says `VERIFY-DISTRIBUTION PASS (darwin/arm64)`.
+
+   ```sh
+   ./scripts/verify-distribution "$version" /path/to/assets
+   ```
+
+6. Install from the tap on a clean machine and run `earwig doctor`:
 
    ```sh
    brew install caliluke/tap/earwig

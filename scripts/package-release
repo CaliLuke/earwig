@@ -22,7 +22,12 @@ if [ ! -d helpers/claude-reader/node_modules ]; then
 fi
 
 os=$(go env GOHOSTOS)
-arch=$(go env GOHOSTARCH)
+host_arch=$(go env GOHOSTARCH)
+arch=$(go env GOARCH)
+if [ "$(go env GOOS)" != "$os" ] || { [ "$arch" != "$host_arch" ] && [ "$os/$host_arch/$arch" != darwin/amd64/arm64 ]; }; then
+	printf 'unsupported release cross-build: %s/%s to %s/%s\n' "$os" "$host_arch" "$(go env GOOS)" "$arch" >&2
+	exit 1
+fi
 case "$os/$arch" in
 	darwin/amd64|darwin/arm64|linux/amd64|linux/arm64) ;;
 	*) printf 'unsupported release target: %s/%s\n' "$os" "$arch" >&2; exit 1 ;;
@@ -47,16 +52,29 @@ dist_dir=${EARWIG_DIST_DIR:-dist}
 mkdir -p "$stage" "$dist_dir"
 ldflags="-s -w -X main.version=$version -X main.commit=$commit -X main.buildDate=$build_date"
 CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$stage/earwig" ./cmd/earwig
-bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+set --
+if [ "$arch" != "$host_arch" ]; then
+	set -- --target=bun-darwin-arm64
+fi
+bun build --compile "$@" --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
 	--outfile "$stage/claude-reader" helpers/claude-reader/index.mjs
+if [ "$os" = darwin ]; then
+	codesign --force --sign - "$stage/earwig"
+	codesign --force --sign - "$stage/claude-reader"
+	./scripts/verify-macos-bundle "$arch" "$stage"
+fi
 cp README.md DESIGN.md VALIDATION.md "$stage/"
 if [ -f LICENSE ]; then
 	cp LICENSE "$stage/"
 fi
 
-"$stage/earwig" version | grep -F "$version" >/dev/null
-mkdir -p "$release_tmp/empty-claude-config"
-CLAUDE_CONFIG_DIR="$release_tmp/empty-claude-config" "$stage/claude-reader" list >/dev/null
+if [ "$arch" = "$host_arch" ]; then
+	"$stage/earwig" version | grep -F "earwig $version (commit $commit," >/dev/null
+	mkdir -p "$release_tmp/empty-claude-config"
+	CLAUDE_CONFIG_DIR="$release_tmp/empty-claude-config" "$stage/claude-reader" list >/dev/null
+else
+	go version -m "$stage/earwig" | grep -F "vcs.revision=$commit" >/dev/null
+fi
 
 tar -czf "$dist_dir/$artifact" -C "$release_tmp" "earwig_$version_number"
 if command -v sha256sum >/dev/null 2>&1; then

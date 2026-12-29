@@ -1,13 +1,28 @@
 #!/bin/sh
 set -eu
 
+version=${1-v0.0.0}
+archive_dir=${2:-}
+if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ -z "$archive_dir" ]; }; then
+	printf 'usage: %s [vMAJOR.MINOR.PATCH archive-directory]\n' "$0" >&2
+	exit 2
+fi
+case "$version" in *[!v0-9.]*) exit 2 ;; esac
+printf '%s\n' "$version" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$'
+if [ -n "$archive_dir" ]; then
+	archive_dir=$(CDPATH= cd -- "$archive_dir" && pwd -P)
+fi
+
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
-version=v0.0.0
 os=$(go env GOHOSTOS)
 arch=$(go env GOHOSTARCH)
-artifact="earwig_0.0.0_${os}_${arch}.tar.gz"
+if [ -n "$archive_dir" ] && [ "$os" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+	# An Intel Go toolchain under Rosetta reports amd64 on Apple Silicon.
+	arch=arm64
+fi
+artifact="earwig_${version#v}_${os}_${arch}.tar.gz"
 tmp_base=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
 distribution_tmp=$(mktemp -d "$tmp_base/earwig-distribution.XXXXXX")
 cleanup() {
@@ -18,19 +33,30 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-EARWIG_DIST_DIR="$distribution_tmp" ./scripts/package-release "$version" >/dev/null
-
-(cd "$distribution_tmp" && if command -v sha256sum >/dev/null 2>&1; then
-	sha256sum -c "$artifact.sha256"
+if [ -n "$archive_dir" ]; then
+	cp "$archive_dir/$artifact" "$archive_dir/$artifact.sha256" "$distribution_tmp/"
 else
-	shasum -a 256 -c "$artifact.sha256"
-fi)
+	EARWIG_DIST_DIR="$distribution_tmp" ./scripts/package-release "$version" >/dev/null
+fi
+
+(
+	cd "$distribution_tmp"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$artifact"
+	else
+		shasum -a 256 "$artifact"
+	fi
+) > "$distribution_tmp/actual.sha256"
+diff "$distribution_tmp/actual.sha256" "$distribution_tmp/$artifact.sha256"
 
 tar -xzf "$distribution_tmp/$artifact" -C "$distribution_tmp"
-package_dir="$distribution_tmp/earwig_0.0.0"
+package_dir="$distribution_tmp/earwig_${version#v}"
 test -f "$package_dir/LICENSE"
+if [ "$os" = darwin ]; then
+	./scripts/verify-macos-bundle "$arch" "$package_dir"
+fi
 "$package_dir/earwig" version > "$distribution_tmp/version.txt"
-grep -F "$version" "$distribution_tmp/version.txt" >/dev/null
+grep -F "earwig $version (commit " "$distribution_tmp/version.txt" >/dev/null
 mkdir -p "$distribution_tmp/workspace"
 claude_config="$distribution_tmp/claude-config"
 project_key=$(printf '%s' "$distribution_tmp/workspace" | sed 's/[^a-zA-Z0-9]/-/g')
@@ -57,7 +83,7 @@ diff -r "$distribution_tmp/json" "$distribution_tmp/manual"
 
 checksums="$distribution_tmp/checksums.txt"
 for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
-	printf '%064d  earwig_0.0.0_%s.tar.gz\n' 0 "$target" >> "$checksums"
+	printf '%064d  earwig_%s_%s.tar.gz\n' 0 "${version#v}" "$target" >> "$checksums"
 done
 ./scripts/render-homebrew-formula "$version" "$checksums" > "$distribution_tmp/earwig.rb"
 ruby -c "$distribution_tmp/earwig.rb" >/dev/null
